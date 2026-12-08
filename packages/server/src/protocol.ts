@@ -176,10 +176,19 @@ export interface Ops {
 			model?: string;
 			thinkingLevel?: ThinkingLevel;
 			jobId: string;
+			/** 最多等待的毫秒数；0 表示提交后立即返回，省略时使用 CLI 默认值。 */
+			waitMs?: number;
 		};
 		result: JobResult;
 	};
-	wait: { params: { jobId: string }; result: JobResult };
+	wait: {
+		params: {
+			jobId: string;
+			/** 最多等待的毫秒数；0 表示立即查询状态，省略时使用 CLI 默认值。 */
+			waitMs?: number;
+		};
+		result: JobResult;
+	};
 	cancel: { params: { jobId: string }; result: JobResult };
 }
 
