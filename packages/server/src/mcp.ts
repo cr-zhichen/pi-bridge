@@ -32,7 +32,7 @@ const INSTRUCTIONS = `pi-bridge 让你在用户的电脑上读写文件、运行
 3. open_session 还会列出电脑上可用的 Skills。任务符合某个 Skill 的描述时，先用 call 调用 read 读取它的 SKILL.md，再按说明操作。
 4. 运行命令用 run；读取、搜索、修改文件用 call 调用 read、grep、find、ls、edit、write。
 5. list_capabilities 列出扩展和 MCP 服务器提供的其他工具。
-6. 用户允许当前任务使用 Pi 时，可以用 delegate 委派；找回以前的委派用 list_delegations，续接时把相应的 delegation_id 传给 delegate。run、call 和 delegate 最多等待约 ${WAIT_SECONDS} 秒，未完成时返回 job_id，用 wait 获取后续输出或结果，用 cancel 停止。`;
+6. 用户允许当前任务使用 Pi 时，可以用 delegate 委派；找回以前的委派用 list_delegations，续接时把相应的 delegation_id 传给 delegate。delegate 默认非阻塞，提交后立即返回 job_id（如需阻塞等待最多 ${WAIT_SECONDS} 秒可传 wait: true）；run 和 call 最多等待约 ${WAIT_SECONDS} 秒，未完成时返回 job_id。之后用 wait 查看状态、进度或结果（默认立即返回，不阻塞；需要等待时传 wait_seconds），用 cancel 停止。对于耗时较长的委派，不要连续循环调用 wait：如果当前环境支持定时任务，建议设定定时任务按 job_id 定期检查；否则直接告知用户任务已启动并附带 job_id，待用户稍后让你查询。`;
 
 export function handleMcp(
 	request: Request,
@@ -270,7 +270,7 @@ function buildServer(
 		"delegate",
 		{
 			title: "委派任务给 Pi",
-			description: `在会话目录中把任务交给 Pi 执行，仅在用户允许或要求使用 Pi 时调用。不传 delegation_id 时会在全新独立会话中执行（Pi 看不到当前聊天上下文，需在 task 中提供完整背景、目标和约束）；需要基于之前某次委派继续追问或补充修改时，可自主传入它返回的 delegation_id 以复用上下文。最多等待约 ${WAIT_SECONDS} 秒，未完成时返回 job_id 和当前进度，用 wait 获取后续进度或结果，用 cancel 停止。`,
+			description: `在会话目录中把任务交给 Pi 执行，仅在用户允许或要求使用 Pi 时调用。不传 delegation_id 时会在全新独立会话中执行（Pi 看不到当前聊天上下文，需在 task 中提供完整背景、目标和约束）；需要基于之前某次委派继续追问或补充修改时，可自主传入它返回的 delegation_id 以复用上下文。默认非阻塞：提交后立即返回 job_id，不阻塞等待（仅对预期很快完成的任务可传 wait: true，最多等约 ${WAIT_SECONDS} 秒）。拿到 job_id 后不要连续循环调用 wait：若当前环境支持定时任务，建议设定定时任务用 wait 查询进度或结果；否则直接告知用户任务已启动并附带 job_id，等用户稍后再查。`,
 			inputSchema: z.object({
 				session_id: sessionId,
 				task: z.string().trim().min(1).describe("交给 Pi 的任务描述"),
@@ -296,10 +296,16 @@ function buildServer(
 					.describe(
 						"思考等级，省略时使用 Pi 的配置（续接时保持该委派会话当前设置）",
 					),
+				wait: z
+					.boolean()
+					.default(false)
+					.describe(
+						`是否阻塞等待结果。默认 false（非阻塞，提交后立即返回 job_id）；设为 true 时最多等待约 ${WAIT_SECONDS} 秒`,
+					),
 			}),
 			annotations: { destructiveHint: true, openWorldHint: true },
 		},
-		async ({ session_id, task, delegation_id, model, thinking_level }) =>
+		async ({ session_id, task, delegation_id, model, thinking_level, wait }) =>
 			jobResult(
 				await forward("delegate", {
 					sessionId: session_id,
@@ -307,6 +313,7 @@ function buildServer(
 					delegationId: delegation_id,
 					model,
 					thinkingLevel: thinking_level,
+					waitMs: wait ? WAIT_MS : 0,
 				}),
 			),
 	);
@@ -314,12 +321,29 @@ function buildServer(
 	server.registerTool(
 		"wait",
 		{
-			title: "等待任务",
-			description: `等待任务，最多约 ${WAIT_SECONDS} 秒，返回新增输出或任务结果。`,
-			inputSchema: z.object({ job_id: jobId }),
+			title: "查询或等待任务",
+			description: `查询任务当前状态、新增输出或结果。默认非阻塞（wait_seconds 为 0，立即返回），适合配合定时任务巡检；需要阻塞等待时传入 wait_seconds（1–${WAIT_SECONDS}）。`,
+			inputSchema: z.object({
+				job_id: jobId,
+				wait_seconds: z
+					.number()
+					.int()
+					.min(0)
+					.max(WAIT_SECONDS)
+					.default(0)
+					.describe(
+						`最多等待的秒数（0–${WAIT_SECONDS}）。默认 0（立即返回当前状态和新增输出）；需要阻塞等待时传入 1–${WAIT_SECONDS}`,
+					),
+			}),
 			annotations: { readOnlyHint: true, openWorldHint: false },
 		},
-		async ({ job_id }) => jobResult(await forward("wait", { jobId: job_id })),
+		async ({ job_id, wait_seconds }) =>
+			jobResult(
+				await forward("wait", {
+					jobId: job_id,
+					waitMs: wait_seconds * 1000,
+				}),
+			),
 	);
 
 	server.registerTool(
@@ -444,7 +468,9 @@ function jobResult(result: Result<JobResult>): CallToolResult {
 function formatStatus(job: JobResult): string {
 	const seconds = Math.round(job.elapsedMs / 1000);
 	if (job.status === "running") {
-		return `仍在运行（已运行 ${seconds} 秒），job_id: ${job.jobId}。用 wait 获取后续输出，或用 cancel 停止。`;
+		return job.kind === "delegate"
+			? `正在后台运行（已运行 ${seconds} 秒），job_id: ${job.jobId}。可用 wait 查询进度或结果，或用 cancel 停止。`
+			: `仍在运行（已运行 ${seconds} 秒），job_id: ${job.jobId}。用 wait 获取后续输出，或用 cancel 停止。`;
 	}
 	if (job.cancelled) {
 		return `已停止（运行了 ${seconds} 秒）。`;

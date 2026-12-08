@@ -158,7 +158,10 @@ export class Bridge {
 			case "delegate":
 				return this.delegate(request.params);
 			case "wait":
-				return this.waitJob(this.job(request.params.jobId));
+				return this.waitJob(
+					this.job(request.params.jobId),
+					request.params.waitMs,
+				);
 			case "cancel":
 				return this.cancel(request.params.jobId);
 		}
@@ -378,7 +381,7 @@ export class Bridge {
 				this.finish(job);
 			}
 		})();
-		return this.waitJob(job);
+		return this.waitJob(job, params.waitMs);
 	}
 
 	private async delegationOverrides(
@@ -662,13 +665,14 @@ export class Bridge {
 		return this.collect(job);
 	}
 
-	/** 最多等待 waitMs，返回上次之后的新增输出。 */
-	private async waitJob(job: Job): Promise<JobResult> {
-		if (!job.finished) {
+	/** 最多等待 waitMs（0 表示立即返回当前状态），返回上次之后的新增输出。 */
+	private async waitJob(job: Job, waitMs = this.waitMs): Promise<JobResult> {
+		const timeoutMs = Math.max(0, Math.min(waitMs, this.waitMs));
+		if (!job.finished && timeoutMs > 0) {
 			const timer = new AbortController();
 			await Promise.race([
 				job.done,
-				sleep(this.waitMs, undefined, { signal: timer.signal }).catch(() => {}),
+				sleep(timeoutMs, undefined, { signal: timer.signal }).catch(() => {}),
 			]);
 			timer.abort();
 		}
