@@ -6,6 +6,8 @@ import {
 	type DeviceInfo,
 	type DeviceMessage,
 	deviceIdOf,
+	FEATURES,
+	type Feature,
 	type OpName,
 	type Ops,
 	PROTOCOL_VERSION,
@@ -33,16 +35,24 @@ function toDeviceAccess(row: AccessRow): DeviceAccess | null {
 		: { mode: row.mode, deviceIds: JSON.parse(row.device_ids) as string[] };
 }
 
-const RECONNECT_TIMEOUT_MS = 3_000;
+const RECONNECT_TIMEOUT_MS = 10_000;
 /** 转发的操作都由 CLI 限时返回；超过这个时间说明设备没有响应。 */
 const REQUEST_TIMEOUT_MS = 60_000;
 const DEVICE_NOT_ALLOWED =
 	"此连接器无权访问这台电脑，请在账号页修改允许访问的电脑。";
+const KNOWN_FEATURES = new Set<string>(FEATURES);
+const FEATURES_TAG_PREFIX = "features:";
 
 interface Pending {
-	ws: WebSocket;
+	deviceId: string;
+	connectorId: string;
+	ws: WebSocket | undefined;
+	payload: string;
+	/** 原连接支持按 request.id 去重时，断线后才允许在宽限期内重发。 */
+	canResend: boolean;
 	resolve: (result: Result<unknown>) => void;
 	timer: ReturnType<typeof setTimeout>;
+	disconnectTimer?: ReturnType<typeof setTimeout>;
 	/** 连接中断或超时时返回的错误。 */
 	lostError: string;
 }
@@ -59,6 +69,24 @@ type DeviceRow = {
 
 function keyTag(keyId: string): string {
 	return `key:${keyId}`;
+}
+
+function parseFeatures(raw: string | null): Feature[] {
+	if (!raw) return [];
+	const seen = new Set<Feature>();
+	for (const part of raw.split(",")) {
+		const name = part.trim();
+		if (KNOWN_FEATURES.has(name)) {
+			seen.add(name as Feature);
+		}
+	}
+	return [...seen];
+}
+
+function featuresTag(features: Feature[]): string | undefined {
+	return features.length > 0
+		? `${FEATURES_TAG_PREFIX}${features.join(",")}`
+		: undefined;
 }
 
 /**
@@ -143,7 +171,13 @@ export class UserHub extends DurableObject<Env> {
 			this.removeDeviceAccess(id);
 		}
 		const { 0: client, 1: server } = new WebSocketPair();
-		this.ctx.acceptWebSocket(server, [id, keyTag(keyId)]);
+		const features = parseFeatures(query.get("features"));
+		const tags = [id, keyTag(keyId)];
+		const featTag = featuresTag(features);
+		if (featTag) {
+			tags.push(featTag);
+		}
+		this.ctx.acceptWebSocket(server, tags);
 		this.sql.exec(
 			`INSERT INTO devices (id, name, platform, version, last_seen, key_id) VALUES (?, ?, ?, ?, ?, ?)
 			ON CONFLICT (id) DO UPDATE SET name = excluded.name, platform = excluded.platform,
@@ -155,6 +189,7 @@ export class UserHub extends DurableObject<Env> {
 			Date.now(),
 			keyId,
 		);
+		this.resendPending(id, server, features.includes("dedup"));
 		for (const reconnect of this.reconnectWaiters.get(id) ?? []) {
 			reconnect(server);
 		}
@@ -166,13 +201,11 @@ export class UserHub extends DurableObject<Env> {
 			return;
 		}
 		const response = JSON.parse(message) as DeviceMessage;
-		const pending = this.pending.get(response.id);
-		if (!pending) {
+		if (!this.pending.has(response.id)) {
 			return;
 		}
-		clearTimeout(pending.timer);
-		this.pending.delete(response.id);
-		pending.resolve(
+		this.settlePending(
+			response.id,
 			response.ok
 				? { ok: true, result: response.result }
 				: { ok: false, error: response.error },
@@ -423,6 +456,9 @@ export class UserHub extends DurableObject<Env> {
 		for (const ws of this.ctx.getWebSockets()) {
 			ws.close(CLOSE_REVOKED, "revoked");
 		}
+		for (const [id, pending] of this.pending) {
+			this.settlePending(id, { ok: false, error: pending.lostError });
+		}
 	}
 
 	deleteAccount(): void {
@@ -435,9 +471,17 @@ export class UserHub extends DurableObject<Env> {
 
 	/** 密钥被吊销时只断开用它连接的设备。 */
 	revokeKey(keyId: string, isConnector: boolean): void {
-		if (isConnector) this.revokeConnectorAccess(keyId);
+		if (isConnector) {
+			this.revokeConnectorAccess(keyId);
+			for (const [id, pending] of this.pending) {
+				if (pending.connectorId === keyId) {
+					this.settlePending(id, { ok: false, error: DEVICE_NOT_ALLOWED });
+				}
+			}
+		}
 		for (const ws of this.ctx.getWebSockets(keyTag(keyId))) {
 			ws.close(CLOSE_REVOKED, "revoked");
+			this.failPending(ws);
 		}
 	}
 
@@ -445,6 +489,11 @@ export class UserHub extends DurableObject<Env> {
 	removeDevice(deviceId: string): boolean {
 		for (const ws of this.ctx.getWebSockets(deviceId)) {
 			ws.close(CLOSE_REVOKED, "removed");
+		}
+		for (const [id, pending] of this.pending) {
+			if (pending.deviceId === deviceId) {
+				this.settlePending(id, { ok: false, error: pending.lostError });
+			}
 		}
 		return this.ctx.storage.transactionSync(() => {
 			const { rowsWritten } = this.sql.exec(
@@ -509,14 +558,31 @@ export class UserHub extends DurableObject<Env> {
 		}
 		const socket = ws;
 		const id = crypto.randomUUID();
-		const remainingMs = REQUEST_TIMEOUT_MS - (Date.now() - startedAt);
+		const payload = JSON.stringify({ type: "request", id, op, params });
+		const canResend = this.hasFeature(socket, "dedup");
+		const remainingMs = Math.max(
+			0,
+			REQUEST_TIMEOUT_MS - (Date.now() - startedAt),
+		);
 		const result = await new Promise<Result<unknown>>((resolve) => {
 			const timer = setTimeout(() => {
-				this.pending.delete(id);
-				resolve({ ok: false, error: lostError });
+				this.settlePending(id, { ok: false, error: lostError });
 			}, remainingMs);
-			this.pending.set(id, { ws: socket, resolve, timer, lostError });
-			socket.send(JSON.stringify({ type: "request", id, op, params }));
+			this.pending.set(id, {
+				deviceId,
+				connectorId,
+				ws: socket,
+				payload,
+				canResend,
+				resolve,
+				timer,
+				lostError,
+			});
+			try {
+				socket.send(payload);
+			} catch {
+				this.disconnected(socket);
+			}
 		});
 		if (result.ok && result.result === undefined) {
 			return {
@@ -552,17 +618,78 @@ export class UserHub extends DurableObject<Env> {
 			.at(-1);
 	}
 
+	private hasFeature(ws: WebSocket, feature: Feature): boolean {
+		const tag = this.ctx
+			.getTags(ws)
+			.find((t) => t.startsWith(FEATURES_TAG_PREFIX));
+		if (!tag) return false;
+		return tag.slice(FEATURES_TAG_PREFIX.length).split(",").includes(feature);
+	}
+
+	private settlePending(id: string, result: Result<unknown>): void {
+		const pending = this.pending.get(id);
+		if (!pending) return;
+		clearTimeout(pending.timer);
+		if (pending.disconnectTimer) {
+			clearTimeout(pending.disconnectTimer);
+		}
+		this.pending.delete(id);
+		pending.resolve(result);
+	}
+
+	private failPending(ws: WebSocket): void {
+		for (const [id, pending] of this.pending) {
+			if (pending.ws === ws) {
+				this.settlePending(id, { ok: false, error: pending.lostError });
+			}
+		}
+	}
+
+	private resendPending(
+		deviceId: string,
+		server: WebSocket,
+		canDedup: boolean,
+	): void {
+		for (const [id, pending] of this.pending) {
+			if (pending.deviceId !== deviceId || pending.ws === server) {
+				continue;
+			}
+			if (!pending.canResend || !canDedup) {
+				this.settlePending(id, { ok: false, error: pending.lostError });
+				continue;
+			}
+			if (!this.canAccessDevice(pending.connectorId, deviceId)) {
+				this.settlePending(id, { ok: false, error: DEVICE_NOT_ALLOWED });
+				continue;
+			}
+			if (pending.disconnectTimer) {
+				clearTimeout(pending.disconnectTimer);
+				pending.disconnectTimer = undefined;
+			}
+			pending.ws = server;
+			try {
+				server.send(pending.payload);
+			} catch {
+				this.disconnected(server);
+				break;
+			}
+		}
+	}
+
 	private disconnected(ws: WebSocket): void {
 		this.touch(ws);
 		for (const [id, pending] of this.pending) {
-			if (pending.ws === ws) {
-				clearTimeout(pending.timer);
-				this.pending.delete(id);
-				pending.resolve({
-					ok: false,
-					error: pending.lostError,
-				});
+			if (pending.ws !== ws) {
+				continue;
 			}
+			if (!pending.canResend) {
+				this.settlePending(id, { ok: false, error: pending.lostError });
+				continue;
+			}
+			pending.ws = undefined;
+			pending.disconnectTimer = setTimeout(() => {
+				this.settlePending(id, { ok: false, error: pending.lostError });
+			}, RECONNECT_TIMEOUT_MS);
 		}
 	}
 
