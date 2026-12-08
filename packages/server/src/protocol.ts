@@ -17,6 +17,10 @@
 
 export const PROTOCOL_VERSION = 1;
 
+/** CLI 可在连接参数 features 中声明的增量能力。 */
+export const FEATURES = ["dedup"] as const;
+export type Feature = (typeof FEATURES)[number];
+
 /** run、call、wait 在本机最多等待的时间，需短于网页版 AI 调用工具的超时。 */
 export const WAIT_MS = 25_000;
 
@@ -53,6 +57,8 @@ export interface ConnectParams {
 	name: string;
 	platform: string;
 	version: string;
+	/** 逗号分隔的能力列表（见 FEATURES）。 */
+	features?: string;
 }
 
 /** 取出会话 ID 或任务 ID 中的设备 ID。设备 ID 不含 "."。 */
