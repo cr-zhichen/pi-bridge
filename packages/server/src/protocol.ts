@@ -3,7 +3,7 @@
  * CLI 直接引用这个文件；一键部署时 Cloudflare 只复制 packages/server，所以放在这里。
  *
  * - Worker 只保存用户和设备，负责鉴权和转发；会话、任务和完整输出都由 CLI 在本机维护。
- * - 网页 AI 用 delegate 把任务交给独立的 Pi 会话（需要追问时可带 delegationId 续接），和 call、run 共用 wait、cancel。
+ * - 网页 AI 用 delegate 把任务交给独立的 Pi 会话（需要追问时可带 delegationId 续接），和 call、run、upload_file 共用 wait、cancel。
  *   Pi 的 read、grep、edit 等通过 call 调用；Skills 由 open_session 和 list_capabilities
  *   给出 SKILL.md 路径，网页 AI 读取后按说明操作。
  * - call 和 run 像模型发起的工具调用一样触发 Pi 扩展的钩子（run 按 bash 工具处理），
@@ -18,7 +18,7 @@
 export const PROTOCOL_VERSION = 1;
 
 /** CLI 可在连接参数 features 中声明的增量能力。 */
-export const FEATURES = ["dedup"] as const;
+export const FEATURES = ["dedup", "upload_file"] as const;
 export type Feature = (typeof FEATURES)[number];
 
 /** run、call、wait 在本机最多等待的时间，需短于网页版 AI 调用工具的超时。 */
@@ -83,14 +83,14 @@ export interface Image {
 }
 
 /**
- * run、call、delegate、wait、cancel 的统一返回。
+ * run、call、delegate、upload_file、wait、cancel 的统一返回。
  *
  * 调用最多等待 WAIT_MS：结束时 status 为 "done"；未结束时为 "running"，
  * 之后用 jobId 调用 wait 继续获取新增输出。
  */
 export interface JobResult {
 	jobId: string;
-	kind: "run" | "call" | "delegate";
+	kind: "run" | "call" | "delegate" | "upload";
 	status: "running" | "done";
 	/** 上次返回之后新增的输出，超出上限时只保留开头和结尾。 */
 	output: string;
@@ -178,6 +178,17 @@ export interface Ops {
 			jobId: string;
 			/** 最多等待的毫秒数；0 表示提交后立即返回，省略时使用 CLI 默认值。 */
 			waitMs?: number;
+		};
+		result: JobResult;
+	};
+	upload_file: {
+		params: {
+			sessionId: string;
+			path: string;
+			uploadUrl: string;
+			uploadToken: string;
+			maxBytes: number;
+			jobId: string;
 		};
 		result: JobResult;
 	};

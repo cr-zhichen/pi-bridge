@@ -37,11 +37,17 @@ export async function handleAdmin(
 			503,
 		);
 	}
+	const registry = registryOf(env);
+	const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
+	if (await registry.isAdminRateLimited(ip)) {
+		return jsonError("管理员密钥尝试次数过多，请稍后重试", 429);
+	}
 	if (!(await isAdmin(request, env))) {
+		await registry.recordAdminFailure(ip);
 		return jsonError("管理员密钥不正确", 401);
 	}
+	await registry.clearAdminFailures(ip);
 
-	const registry = registryOf(env);
 	const [, , id, action] = parts;
 
 	if (!id && request.method === "GET") {
@@ -54,9 +60,11 @@ export async function handleAdmin(
 		if (query.length > 254) return jsonError("搜索内容过长");
 		const { users, ...pagination } = await registry.listUsers(page, query);
 		const detailed = await Promise.all(
-			users.map(async (user) => {
+			users.map(async ({ hadDevices, ...user }) => {
 				const [devices, grants] = await Promise.all([
-					hubOf(env, user.id).listDevices(),
+					hadDevices || user.keyCount > 0
+						? hubOf(env, user.id).listDevices()
+						: Promise.resolve([]),
 					listGrants(env, user.id),
 				]);
 				return { ...user, devices, appCount: grants.length };

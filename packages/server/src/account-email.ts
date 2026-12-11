@@ -90,11 +90,14 @@ export async function handleAccountEmail(
 			sessionHash,
 		);
 		if (!result.ok) return jsonError(result.error, result.status);
-		return respondWithFlow(request, sender, ctx, purpose, {
+		return respondWithFlow(request, sender, ctx, registry, purpose, {
 			flow,
+			challengeId: challenge.id,
 			email: result.email,
+			ip,
 			send: result.send,
 			code,
+			isStart: false,
 		});
 	}
 	if (action !== "start") return notFound();
@@ -150,11 +153,14 @@ export async function handleAccountEmail(
 		binding,
 	);
 	if (!result.ok) return jsonError(result.error, result.status);
-	return respondWithFlow(request, sender, ctx, purpose, {
+	return respondWithFlow(request, sender, ctx, registry, purpose, {
 		flow,
+		challengeId: challenge.id,
 		email,
+		ip,
 		send: result.send,
 		code,
+		isStart: true,
 	});
 }
 
@@ -169,13 +175,25 @@ async function respondWithFlow(
 	request: Request,
 	sender: { binding: SendEmail; from: string },
 	ctx: ExecutionContext,
+	registry: RegistryStub,
 	purpose: EmailPurpose,
 	{
 		flow,
+		challengeId,
 		email,
+		ip,
 		send,
 		code,
-	}: { flow: string; email: string; send: boolean; code: string },
+		isStart,
+	}: {
+		flow: string;
+		challengeId: string;
+		email: string;
+		ip: string;
+		send: boolean;
+		code: string;
+		isStart: boolean;
+	},
 ): Promise<Response> {
 	if (send) {
 		const origin = new URL(request.url).origin;
@@ -193,7 +211,10 @@ async function respondWithFlow(
 				},
 			);
 		if (purpose === "reset") ctx.waitUntil(task);
-		else if (!(await task)) return jsonError("验证码发送失败，请稍后重试", 503);
+		else if (!(await task)) {
+			await registry.rollbackEmailFlow(challengeId, email, ip, isStart);
+			return jsonError("验证码发送失败，请稍后重试", 503);
+		}
 	}
 	return Response.json({ flow });
 }

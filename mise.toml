@@ -27,8 +27,11 @@ run = [
 ]
 
 [tasks.test]
-description = "运行单元测试"
-run = "node --test packages/cli/src/*.test.ts"
+description = "运行单元测试与服务端集成测试"
+run = [
+  "node --test packages/cli/src/*.test.ts",
+  "node --test packages/server/test/*.test.ts",
+]
 
 [tasks.test-pi]
 description = "在指定版本的 Pi 上检查 CLI，版本跟在 -- 之后，不指定时用最新版"

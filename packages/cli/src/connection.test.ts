@@ -79,10 +79,10 @@ function makeResponse(id: string, output: string): Response {
 	};
 }
 
-test("connectUrl 携带 features=dedup", () => {
+test("connectUrl 携带 features=dedup,upload_file", () => {
 	const url = connectUrl(CONFIG);
 	assert.equal(url.protocol, "wss:");
-	assert.equal(url.searchParams.get("features"), "dedup");
+	assert.equal(url.searchParams.get("features"), "dedup,upload_file");
 	assert.equal(url.searchParams.get("device"), CONFIG.deviceId);
 });
 
@@ -274,6 +274,105 @@ test("心跳超时后主动关闭连接并触发重连", async () => {
 		assert.equal(ws1.closed, true);
 		assert.ok(ws1.sent.includes("ping"));
 		assert.ok(sockets.length >= 2);
+	} finally {
+		dispose();
+	}
+});
+
+test("WebSocket 握手超时后自动关闭、检查设备并退避重连，正常打开后不误触发", async () => {
+	const sockets: FakeSocket[] = [];
+	let deviceChecks = 0;
+	let resolveSecondSocket!: (ws: FakeSocket) => void;
+	const secondSocketReady = new Promise<FakeSocket>((resolve) => {
+		resolveSecondSocket = resolve;
+	});
+
+	const dispose = connect(
+		CONFIG,
+		{ handle: async (req) => makeResponse(req.id, "") },
+		() => {},
+		{
+			createSocket: () => {
+				const ws = new FakeSocket();
+				sockets.push(ws);
+				if (sockets.length === 2) {
+					resolveSecondSocket(ws);
+				}
+				return ws;
+			},
+			checkDevices: async () => {
+				deviceChecks++;
+				return undefined;
+			},
+			connectTimeoutMs: 30,
+			retryDelaysMs: [15],
+			pingIntervalMs: 60_000,
+			deadAfterMs: 120_000,
+		},
+	);
+
+	try {
+		const ws1 = sockets[0];
+		assert.ok(ws1);
+		assert.equal(ws1.readyState, WebSocket.CONNECTING);
+
+		// ws1 保持 CONNECTING 不触发 onopen / onclose，超时后应关闭并重连建立 ws2
+		const ws2 = await secondSocketReady;
+		assert.equal(ws1.closed, true);
+		assert.equal(deviceChecks, 1);
+		assert.equal(sockets.length, 2);
+
+		// ws2 正常打开后，等待超过 connectTimeoutMs 不应被误关闭或再次检查/重连
+		ws2.open();
+		await sleep(80);
+		assert.equal(ws2.closed, false);
+		assert.equal(ws2.readyState, WebSocket.OPEN);
+		assert.equal(deviceChecks, 1);
+		assert.equal(sockets.length, 2);
+	} finally {
+		dispose();
+	}
+});
+
+test("WebSocket 握手超时后检查设备返回 401 时停止重连", async () => {
+	const sockets: FakeSocket[] = [];
+	let deviceChecks = 0;
+	let resolveStopped!: () => void;
+	const stopped = new Promise<void>((resolve) => {
+		resolveStopped = resolve;
+	});
+
+	const dispose = connect(
+		CONFIG,
+		{ handle: async (req) => makeResponse(req.id, "") },
+		() => {
+			resolveStopped();
+		},
+		{
+			createSocket: () => {
+				const ws = new FakeSocket();
+				sockets.push(ws);
+				return ws;
+			},
+			checkDevices: async () => {
+				deviceChecks++;
+				return 401;
+			},
+			connectTimeoutMs: 25,
+			retryDelaysMs: [10],
+			pingIntervalMs: 60_000,
+			deadAfterMs: 120_000,
+		},
+	);
+
+	try {
+		const ws1 = sockets[0];
+		assert.ok(ws1);
+		await stopped;
+		assert.equal(ws1.closed, true);
+		assert.equal(deviceChecks, 1);
+		await sleep(30);
+		assert.equal(sockets.length, 1);
 	} finally {
 		dispose();
 	}

@@ -167,7 +167,7 @@ ${EMAIL_AUTH_VIEWS}
 			<span class="mark">!</span>
 			<div>
 				<strong>正在使用旧版密钥</strong>
-				<p>请重新添加标有「旧密钥」的电脑，全部更换后吊销旧密钥。</p>
+				<p>请重新添加标有「旧密钥」的电脑，全部更换后吊销旧密钥。更换后如应用只授权了指定电脑，需在上方「已授权的应用」中重新勾选。</p>
 				<div class="actions"><button class="btn small" id="revoke-legacy">吊销旧密钥</button><button class="link" id="hide-legacy">稍后提醒</button></div>
 			</div>
 		</div>

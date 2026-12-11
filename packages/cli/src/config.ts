@@ -7,6 +7,9 @@ import type { DeviceInfo } from "../../server/src/protocol.ts";
 export const DATA_DIR = join(homedir(), ".pi-bridge");
 export const JOBS_DIR = join(DATA_DIR, "jobs");
 export const SERVICE_LOG = join(DATA_DIR, "service.log");
+export const SERVICE_ENV_FILE = join(DATA_DIR, "service.env");
+export const SERVICE_ENV_JSON = join(DATA_DIR, "service.env.json");
+export const SERVICE_LOG_ENV = "PI_BRIDGE_SERVICE_LOG";
 const CONFIG_PATH = join(DATA_DIR, "config.json");
 
 export interface Config {

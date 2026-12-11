@@ -55,7 +55,7 @@ const MAX_FAILURES_PER_IP = 20;
 /** 密钥的最后使用时间最多每分钟写一次，避免每个 MCP 请求都写库。 */
 const LAST_USED_RESOLUTION_MS = 60 * 1000;
 
-const SCHEMA_VERSION = 4;
+const SCHEMA_VERSION = 5;
 
 /** 用户名统一转为小写。 */
 export function normalizeUsername(value: unknown): string {
@@ -195,6 +195,9 @@ export class Registry extends DurableObject<Env> {
 			key.hint,
 			key.createdAt,
 		);
+		if (scope === "device") {
+			this.sql.exec("UPDATE users SET had_devices = 1 WHERE id = ?", userId);
+		}
 		return { ok: true, key, token };
 	}
 
@@ -221,7 +224,7 @@ export class Registry extends DurableObject<Env> {
 		requestedPage: number,
 		query: string,
 	): {
-		users: (User & { keyCount: number })[];
+		users: (User & { keyCount: number; hadDevices: boolean })[];
 		total: number;
 		page: number;
 		pageCount: number;
@@ -240,8 +243,8 @@ export class Registry extends DurableObject<Env> {
 		const pageCount = Math.max(1, Math.ceil(total / USERS_PER_PAGE));
 		const page = Math.min(requestedPage, pageCount);
 		const users = this.sql
-			.exec<UserRow & { key_count: number }>(
-				`SELECT ${USER_COLUMNS},
+			.exec<UserRow & { key_count: number; had_devices: number }>(
+				`SELECT ${USER_COLUMNS}, users.had_devices,
 					(SELECT count(*) FROM keys WHERE keys.user_id = users.id) AS key_count
 				FROM users ${filter} ORDER BY created_at, id LIMIT ? OFFSET ?`,
 				...bindings,
@@ -249,7 +252,11 @@ export class Registry extends DurableObject<Env> {
 				(page - 1) * USERS_PER_PAGE,
 			)
 			.toArray()
-			.map((row) => ({ ...toUser(row), keyCount: row.key_count }));
+			.map((row) => ({
+				...toUser(row),
+				keyCount: row.key_count,
+				hadDevices: row.had_devices === 1,
+			}));
 		return { users, total, page, pageCount, pageSize: USERS_PER_PAGE };
 	}
 
@@ -297,6 +304,17 @@ export class Registry extends DurableObject<Env> {
 			user.createdAt,
 		);
 		return { ok: true, user };
+	}
+
+	isActiveUser(id: string): boolean {
+		return (
+			this.sql
+				.exec(
+					"SELECT 1 FROM users WHERE id = ? AND disabled = 0 AND deleting = 0",
+					id,
+				)
+				.toArray().length > 0
+		);
 	}
 
 	isRetainedUser(id: string): boolean {
@@ -487,20 +505,20 @@ export class Registry extends DurableObject<Env> {
 		};
 	}
 
+	isAdminRateLimited(ip: string): boolean {
+		return this.failuresOf(`admin-ip:${ip}`) >= MAX_FAILURES_PER_IP;
+	}
+
+	recordAdminFailure(ip: string): void {
+		this.recordFailures([`admin-ip:${ip}`]);
+	}
+
+	clearAdminFailures(ip: string): void {
+		this.sql.exec("DELETE FROM login_attempts WHERE key = ?", `admin-ip:${ip}`);
+	}
+
 	recordLoginFailure(attemptKey: string, ip: string): void {
-		const now = Date.now();
-		this.sql.exec(
-			"DELETE FROM login_attempts WHERE window_start <= ?",
-			now - LOGIN_WINDOW_MS,
-		);
-		for (const key of [attemptKey, `ip:${ip}`]) {
-			this.sql.exec(
-				`INSERT INTO login_attempts (key, failures, window_start) VALUES (?, 1, ?)
-				ON CONFLICT (key) DO UPDATE SET failures = failures + 1`,
-				key,
-				now,
-			);
-		}
+		this.recordFailures([attemptKey, `ip:${ip}`]);
 	}
 
 	/** 在验证密码后重新检查登录标识和账号是否仍有效。 */
@@ -559,6 +577,17 @@ export class Registry extends DurableObject<Env> {
 		binding: { sessionHash: string; passwordHash: string } | null,
 	): EmailResult<{ send: boolean }> {
 		return this.ctx.storage.transactionSync(() => {
+			if (
+				purpose === "register" &&
+				registration &&
+				this.usernameTaken(registration.username)
+			) {
+				return {
+					ok: false,
+					error: `用户名「${registration.username}」已被使用`,
+					status: 409,
+				};
+			}
 			const existing = this.userByEmail(email);
 			const bindingUser = binding
 				? this.sessionUser(binding.sessionHash)
@@ -646,6 +675,18 @@ export class Registry extends DurableObject<Env> {
 		});
 	}
 
+	rollbackEmailFlow(
+		flowId: string,
+		email: string,
+		ip: string,
+		removeFlow: boolean,
+	): void {
+		this.ctx.storage.transactionSync(() => {
+			this.emailChallenges.rollbackSend(email, ip);
+			if (removeFlow) this.emailChallenges.remove(flowId);
+		});
+	}
+
 	verifyResetCode(challenge: EmailFlow): boolean {
 		return this.ctx.storage.transactionSync(() => {
 			return !!this.emailChallenges.verify(challenge, "reset", null)?.userId;
@@ -666,13 +707,14 @@ export class Registry extends DurableObject<Env> {
 			);
 			if (!pending) return invalidCode();
 			if (purpose === "register" && pending.username && pending.passwordHash) {
-				this.emailChallenges.remove(challenge.id);
-				return this.createUser({
+				const result = this.createUser({
 					username: pending.username,
 					email: pending.email,
 					passwordHash: pending.passwordHash,
 					mustChangePassword: false,
 				});
+				if (result.ok) this.emailChallenges.remove(challenge.id);
+				return result;
 			}
 			if (purpose === "bind" && sessionHash && pending.userId) {
 				const user = this.sessionUser(sessionHash);
@@ -682,8 +724,9 @@ export class Registry extends DurableObject<Env> {
 					user.email
 				)
 					return invalidCode();
-				this.emailChallenges.remove(challenge.id);
-				return this.updateBoundEmail(user.id, pending.email);
+				const result = this.updateBoundEmail(user.id, pending.email);
+				if (result.ok) this.emailChallenges.remove(challenge.id);
+				return result;
 			}
 			if (purpose === "reset" && pending.userId && resetPasswordHash) {
 				const user = this.userByEmail(pending.email);
@@ -734,6 +777,22 @@ export class Registry extends DurableObject<Env> {
 		);
 	}
 
+	private recordFailures(keys: string[]): void {
+		const now = Date.now();
+		this.sql.exec(
+			"DELETE FROM login_attempts WHERE window_start <= ?",
+			now - LOGIN_WINDOW_MS,
+		);
+		for (const key of keys) {
+			this.sql.exec(
+				`INSERT INTO login_attempts (key, failures, window_start) VALUES (?, 1, ?)
+				ON CONFLICT (key) DO UPDATE SET failures = failures + 1`,
+				key,
+				now,
+			);
+		}
+	}
+
 	private failuresOf(key: string): number {
 		const row = this.sql
 			.exec<{ failures: number; window_start: number }>(
@@ -780,7 +839,16 @@ export class Registry extends DurableObject<Env> {
 				this.emailChallenges.migrate();
 				this.sql.exec("DELETE FROM login_attempts WHERE key LIKE 'user:%'");
 			}
-			this.sql.exec("ALTER TABLE users DROP COLUMN name");
+			if (version < 4) {
+				this.sql.exec("ALTER TABLE users DROP COLUMN name");
+			}
+			if (version < 5) {
+				this.sql.exec(
+					"ALTER TABLE users ADD COLUMN had_devices INTEGER NOT NULL DEFAULT 0",
+				);
+				// 已有用户可能曾经绑定过电脑并吊销了密钥，标记为需要查询 UserHub
+				this.sql.exec("UPDATE users SET had_devices = 1");
+			}
 
 			this.sql.exec(
 				"INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)",

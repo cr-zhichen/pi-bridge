@@ -15,6 +15,8 @@ import { accountUrl, type Config } from "./config.ts";
 const PING_INTERVAL_MS = 10_000;
 /** 这么久没有收到任何消息，就认为连接已失效并重连。 */
 const DEAD_AFTER_MS = 25_000;
+/** 建立 WebSocket 连接的超时时间。 */
+const CONNECT_TIMEOUT_MS = 15_000;
 /** 已完成响应的缓存时间，需覆盖服务端 60 秒总超时。 */
 const RESPONSE_CACHE_TTL_MS = 120_000;
 const RETRY_DELAYS_MS = [
@@ -33,6 +35,7 @@ export interface ConnectOptions {
 	) => Promise<DeviceInfo[] | number | undefined>;
 	pingIntervalMs?: number;
 	deadAfterMs?: number;
+	connectTimeoutMs?: number;
 	responseCacheTtlMs?: number;
 	retryDelaysMs?: number[];
 }
@@ -57,6 +60,7 @@ export function connect(
 	const checkDevices = options.checkDevices ?? fetchDevices;
 	const pingIntervalMs = options.pingIntervalMs ?? PING_INTERVAL_MS;
 	const deadAfterMs = options.deadAfterMs ?? DEAD_AFTER_MS;
+	const connectTimeoutMs = options.connectTimeoutMs ?? CONNECT_TIMEOUT_MS;
 	const responseCacheTtlMs =
 		options.responseCacheTtlMs ?? RESPONSE_CACHE_TTL_MS;
 	const retryDelaysMs = options.retryDelaysMs ?? RETRY_DELAYS_MS;
@@ -66,6 +70,7 @@ export function connect(
 	let activeWs: SocketLike | undefined;
 	let currentWs: SocketLike | undefined;
 	let heartbeat: ReturnType<typeof setInterval> | undefined;
+	let connectTimer: ReturnType<typeof setTimeout> | undefined;
 	let retryTimer: ReturnType<typeof setTimeout> | undefined;
 	const records = new Map<string, RequestRecord>();
 
@@ -129,6 +134,8 @@ export function connect(
 				return;
 			}
 			closed = true;
+			clearTimeout(connectTimer);
+			connectTimer = undefined;
 			clearInterval(heartbeat);
 			heartbeat = undefined;
 			if (activeWs === ws) {
@@ -187,6 +194,8 @@ export function connect(
 			if (disposed || closed) {
 				return;
 			}
+			clearTimeout(connectTimer);
+			connectTimer = undefined;
 			opened = true;
 			retries = 0;
 			activeWs = ws;
@@ -210,6 +219,12 @@ export function connect(
 			void handleRequest(request);
 		};
 		ws.onclose = (event) => onClosed(event.code, event.reason);
+		connectTimer = setTimeout(() => {
+			if (!opened && !closed && !disposed) {
+				ws.close();
+				onClosed(1006, "");
+			}
+		}, connectTimeoutMs);
 	};
 
 	const dispose = () => {
@@ -217,6 +232,8 @@ export function connect(
 			return;
 		}
 		disposed = true;
+		clearTimeout(connectTimer);
+		connectTimer = undefined;
 		clearInterval(heartbeat);
 		clearTimeout(retryTimer);
 		for (const record of records.values()) {

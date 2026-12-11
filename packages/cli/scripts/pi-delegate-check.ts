@@ -29,15 +29,9 @@ export async function checkDelegation(
 			...options,
 		});
 	assert.equal(opened.hasModels, false);
-	const missingModel = await run(
-		"no-model",
-		opened.sessionId,
-		"This task requires a model.",
-	);
-	assert.equal(missingModel.isError, true);
-	assert.match(
-		missingModel.output,
-		/no models? (available|selected)|no api key found/i,
+	await assert.rejects(
+		run("no-model", opened.sessionId, "This task requires a model."),
+		/没有选中的 Pi 模型/,
 	);
 
 	let releaseSlow: (() => void) | undefined;
@@ -310,26 +304,23 @@ export async function checkDelegation(
 		});
 
 		// 模型和思考等级前置校验失败
-		const unknown = await run(
-			"unknown",
-			session.sessionId,
-			"Use a missing model",
-			{
+		await assert.rejects(
+			run("unknown", session.sessionId, "Use a missing model", {
 				model: "fixture/missing",
-			},
+			}),
+			/不可用/,
 		);
-		assert.equal(unknown.isError, true);
-		assert.match(unknown.output, /不可用/);
-		const unsupported = await run(
-			"unsupported",
-			session.sessionId,
-			"Use an unavailable thinking level",
-			{
-				thinkingLevel: "max",
-			},
+		await assert.rejects(
+			run(
+				"unsupported",
+				session.sessionId,
+				"Use an unavailable thinking level",
+				{
+					thinkingLevel: "max",
+				},
+			),
+			/不支持思考等级 max/,
 		);
-		assert.equal(unsupported.isError, true);
-		assert.match(unsupported.output, /不支持思考等级 max/);
 
 		// 提供商报错时，如果 Pi 保存了这一轮，返回可恢复的历史 ID。
 		const rejected = await run(
@@ -476,16 +467,17 @@ export async function checkDelegation(
 		const modelConfig = JSON.parse(readFileSync(modelsPath, "utf8"));
 		modelConfig.providers.fixture.models.pop();
 		writeFileSync(modelsPath, JSON.stringify(modelConfig));
-		const unavailable = await run(
-			"removed-model",
-			session.sessionId,
-			"Follow up after removing model",
-			{
-				delegationId: updatedDefault.delegationId,
-			},
+		await assert.rejects(
+			run(
+				"removed-model",
+				session.sessionId,
+				"Follow up after removing model",
+				{
+					delegationId: updatedDefault.delegationId,
+				},
+			),
+			/「fixture\/alternate」不可用/,
 		);
-		assert.equal(unavailable.isError, true);
-		assert.match(unavailable.output, /「fixture\/alternate」不可用/);
 	} finally {
 		provider.closeAllConnections();
 		await new Promise<void>((resolve) => provider.close(() => resolve()));
