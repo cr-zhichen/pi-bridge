@@ -1,10 +1,13 @@
 import { randomBytes } from "node:crypto";
 import {
+	appendFileSync,
 	closeSync,
+	createReadStream,
 	mkdirSync,
 	openSync,
 	readdirSync,
 	realpathSync,
+	renameSync,
 	rmSync,
 	statSync,
 	writeFileSync,
@@ -12,6 +15,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
+import { Readable } from "node:stream";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { AgentTool, AgentToolCall } from "@earendil-works/pi-agent-core";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
@@ -28,7 +32,7 @@ import type {
 	ThinkingLevel,
 } from "../../server/src/protocol.ts";
 import { WAIT_MS } from "../../server/src/protocol.ts";
-import { JOBS_DIR } from "./config.ts";
+import { DATA_DIR, JOBS_DIR, SERVICE_LOG, SERVICE_LOG_ENV } from "./config.ts";
 import { clip, readLog } from "./output.ts";
 import type { PiSdk } from "./pi.ts";
 import {
@@ -41,8 +45,14 @@ import {
 
 /** 会话空闲这么久且没有运行中的任务时释放。 */
 const SESSION_IDLE_MS = 30 * 60_000;
+/** 已结束任务在活跃会话中保留的时间。 */
+const JOB_RETENTION_MS = 30 * 60_000;
 /** 完整输出文件保留的时间。 */
 const JOB_LOG_TTL_MS = 7 * 24 * 60 * 60_000;
+/** 定期清理磁盘过期输出文件的间隔。 */
+const JOB_LOG_SWEEP_INTERVAL_MS = 24 * 60 * 60_000;
+/** 后台服务单个日志文件的上限，超出后轮转为 .1。 */
+const SERVICE_LOG_MAX_BYTES = 5 * 1024 * 1024;
 
 interface Session {
 	id: string;
@@ -84,8 +94,10 @@ export class Bridge {
 	pi: PiSdk;
 	waitMs: number;
 	sessions = new Map<string, Session>();
+	private pendingSessions = new Map<string, Promise<Session>>();
 	private activeDelegations = new Map<string, string>();
 	private shuttingDown = false;
+	private lastLogSweepAt: number;
 	jobs = new Map<string, Job>();
 	sweeper: NodeJS.Timeout;
 
@@ -93,11 +105,20 @@ export class Bridge {
 		this.deviceId = deviceId;
 		this.pi = pi;
 		this.waitMs = waitMs;
-		this.sweeper = setInterval(() => this.releaseIdleSessions(), 60_000);
+		this.sweeper = setInterval(() => this.sweep(), 60_000);
 		removeOldJobLogs();
+		this.lastLogSweepAt = Date.now();
 	}
 
 	async handle(request: Request): Promise<Response> {
+		if (this.shuttingDown) {
+			return {
+				type: "response",
+				id: request.id,
+				ok: false,
+				error: "pi-bridge 正在退出，请稍后重试。",
+			};
+		}
 		log(describe(request));
 		try {
 			const result = await this.dispatch(request);
@@ -115,11 +136,28 @@ export class Bridge {
 		for (const job of this.jobs.values()) {
 			job.abort.abort();
 		}
-		await Promise.all(
-			[...this.jobs.values()]
-				.filter((job) => job.kind === "delegate")
-				.map((job) => job.done),
-		);
+		const delegateJobs = [...this.jobs.values()]
+			.filter((job) => job.kind === "delegate")
+			.map((job) => job.done);
+		const runningOther = [...this.jobs.values()]
+			.filter(
+				(job) => !job.finished && (job.kind === "run" || job.kind === "upload"),
+			)
+			.map((job) => job.done);
+		const waits: Promise<unknown>[] = [];
+		if (delegateJobs.length > 0) {
+			waits.push(Promise.all(delegateJobs));
+		}
+		if (runningOther.length > 0) {
+			const timer = new AbortController();
+			waits.push(
+				Promise.race([
+					Promise.all(runningOther),
+					sleep(2_000, undefined, { signal: timer.signal }).catch(() => {}),
+				]).finally(() => timer.abort()),
+			);
+		}
+		await Promise.all(waits);
 		const runtimes = new Set(
 			[...this.sessions.values()].map(({ pi }) => pi.modelRuntime),
 		);
@@ -157,6 +195,8 @@ export class Bridge {
 				);
 			case "delegate":
 				return this.delegate(request.params);
+			case "upload_file":
+				return this.uploadFile(request.params);
 			case "wait":
 				return this.waitJob(
 					this.job(request.params.jobId),
@@ -180,19 +220,35 @@ export class Bridge {
 			return this.refreshSessionDescription(existing);
 		}
 
-		const pi = await this.createPiSession(cwd);
-		const session: Session = {
-			id: this.newId(),
-			cwd,
-			delegationCwd,
-			pi,
-			contextFiles: pi.resourceLoader
-				.getAgentsFiles()
-				.agentsFiles.map((f) => f.path),
-			lastUsed: Date.now(),
-			jobs: new Set(),
-		};
-		this.sessions.set(session.id, session);
+		const key = `${cwd}\0${delegationCwd}`;
+		let pending = this.pendingSessions.get(key);
+		if (!pending) {
+			pending = (async () => {
+				const pi = await this.createPiSession(cwd);
+				if (this.shuttingDown) {
+					await closePiSession(pi);
+					throw new Error("pi-bridge 正在退出，请稍后重试。");
+				}
+				const session: Session = {
+					id: this.newId(),
+					cwd,
+					delegationCwd,
+					pi,
+					contextFiles: pi.resourceLoader
+						.getAgentsFiles()
+						.agentsFiles.map((f) => f.path),
+					lastUsed: Date.now(),
+					jobs: new Set(),
+				};
+				this.sessions.set(session.id, session);
+				return session;
+			})().finally(() => {
+				this.pendingSessions.delete(key);
+			});
+			this.pendingSessions.set(key, pending);
+		}
+		const session = await pending;
+		session.lastUsed = Date.now();
 		return describeSession(session);
 	}
 
@@ -203,18 +259,14 @@ export class Bridge {
 		return describeSession(session, startup);
 	}
 
-	private async resolveStartupSelection(
-		session: Session,
-		signal?: AbortSignal,
-	): Promise<{
+	private async resolveStartupSelection(session: Session): Promise<{
 		model: AgentSession["model"];
 		thinkingLevel: ThinkingLevel;
 		modelRuntime: AgentSession["modelRuntime"];
 	}> {
 		const { sdk } = this.pi;
 		const { cwd, pi } = session;
-		await pi.modelRuntime.refresh({ allowNetwork: false, signal });
-		signal?.throwIfAborted();
+		await pi.modelRuntime.refresh({ allowNetwork: false });
 		// 让 SDK 按最新设置解析启动模型，继续使用工作会话已注册的模型提供商。
 		const { session: startup } = await sdk.createAgentSession({
 			cwd,
@@ -321,9 +373,6 @@ export class Bridge {
 	private async delegate(
 		params: Ops["delegate"]["params"],
 	): Promise<JobResult> {
-		if (this.shuttingDown) {
-			throw new Error("pi-bridge 正在退出，请重启后再委派任务。");
-		}
 		const session = this.session(params.sessionId);
 		const history = delegationHistory(
 			this.pi.sdk,
@@ -337,18 +386,24 @@ export class Bridge {
 			);
 		}
 
-		const job = this.createJob(params.jobId, "delegate", session);
-		this.activeDelegations.set(history.id, job.id);
+		this.activeDelegations.set(history.id, params.jobId);
+		let overrides: DelegationOptions;
+		let job: Job;
+		try {
+			overrides = await this.delegationOverrides(session, params, history.file);
+			if (this.shuttingDown) {
+				throw new Error("pi-bridge 正在退出，请稍后重试。");
+			}
+			job = this.createJob(params.jobId, "delegate", session);
+		} catch (error) {
+			this.activeDelegations.delete(history.id);
+			throw error;
+		}
+
 		job.delegationId = history.file ? history.id : undefined;
 		const signal = job.abort.signal;
 		job.done = (async () => {
 			try {
-				const overrides = await this.delegationOverrides(
-					session,
-					params,
-					history.file,
-					signal,
-				);
 				const result = await runPiDelegation(
 					this.pi.cliPath,
 					history,
@@ -388,12 +443,7 @@ export class Bridge {
 		session: Session,
 		{ model, thinkingLevel }: Ops["delegate"]["params"],
 		sessionFile: string | undefined,
-		signal: AbortSignal,
 	): Promise<DelegationOptions> {
-		if (!sessionFile && !model && !thinkingLevel) {
-			return {};
-		}
-
 		const previous = sessionFile
 			? this.pi.sdk.SessionManager.open(sessionFile).buildSessionContext()
 			: undefined;
@@ -407,8 +457,8 @@ export class Bridge {
 				`${previous.model.provider}/${previous.model.modelId}`);
 		let selected: AgentSession["model"];
 		if (requestedModel) {
-			await modelRuntime.refresh({ allowNetwork: false, signal });
-			const available = await modelRuntime.getAvailable(undefined, { signal });
+			await modelRuntime.refresh({ allowNetwork: false });
+			const available = await modelRuntime.getAvailable();
 			selected = available.find(
 				(candidate) => modelId(candidate) === requestedModel,
 			);
@@ -418,7 +468,7 @@ export class Bridge {
 				);
 			}
 		} else {
-			const startup = await this.resolveStartupSelection(session, signal);
+			const startup = await this.resolveStartupSelection(session);
 			selected = startup.model;
 			if (!selected || !modelRuntime.getModel(selected.provider, selected.id)) {
 				throw new Error("没有选中的 Pi 模型，请在电脑上的 Pi 中配置默认模型。");
@@ -466,54 +516,74 @@ export class Bridge {
 				`命令被 Pi 扩展阻止${decision.reason ? `：${decision.reason}` : ""}`,
 			);
 		}
+		if (this.shuttingDown) {
+			throw new Error("pi-bridge 正在退出，请稍后重试。");
+		}
 
 		const job = this.createJob(jobId, "run", session);
-		const settings = session.pi.settingsManager;
-		const prefix = settings.getShellCommandPrefix();
-		const shell = this.pi.sdk.createLocalBashOperations({
-			shellPath: settings.getShellPath(),
-		});
-		await runner.emit({
-			type: "tool_execution_start",
-			toolCallId: job.id,
-			toolName: "bash",
-			args: input,
-		});
+		let fd: number | undefined;
+		try {
+			const settings = session.pi.settingsManager;
+			const prefix = settings.getShellCommandPrefix();
+			const shell = this.pi.sdk.createLocalBashOperations({
+				shellPath: settings.getShellPath(),
+			});
+			await runner.emit({
+				type: "tool_execution_start",
+				toolCallId: job.id,
+				toolName: "bash",
+				args: input,
+			});
 
-		const fd = openSync(job.logPath, "w");
-		const write = (data: Buffer) => {
-			writeSync(fd, data);
-			job.written += data.length;
-		};
-		job.done = shell
-			.exec(
+			const logFd = openSync(job.logPath, "w");
+			fd = logFd;
+			const write = (data: Buffer) => {
+				writeSync(logFd, data);
+				job.written += data.length;
+			};
+			const execPromise = shell.exec(
 				prefix ? `${prefix}\n${input.command}` : input.command,
 				session.cwd,
 				{
 					onData: write,
 					signal: job.abort.signal,
 				},
-			)
-			.then(
-				({ exitCode }) => {
-					job.exitCode = exitCode;
-				},
-				(error: unknown) => {
-					job.exitCode = null;
-					if (!job.cancelled) {
-						write(
-							Buffer.from(
-								`\n${error instanceof Error ? error.message : error}\n`,
-							),
-						);
+			);
+			fd = undefined;
+			job.done = execPromise
+				.then(
+					({ exitCode }) => {
+						job.exitCode = exitCode;
+					},
+					(error: unknown) => {
+						job.exitCode = null;
+						if (!job.cancelled) {
+							write(
+								Buffer.from(
+									`\n${error instanceof Error ? error.message : error}\n`,
+								),
+							);
+						}
+					},
+				)
+				.finally(async () => {
+					closeSync(logFd);
+					try {
+						await this.emitRunResult(job, input);
+					} catch {
+						// 忽略扩展钩子异常，确保任务状态能正常收敛
+					} finally {
+						this.finish(job);
 					}
-				},
-			)
-			.finally(async () => {
+				});
+		} catch (error) {
+			if (fd !== undefined) {
 				closeSync(fd);
-				await this.emitRunResult(job, input);
-				this.finish(job);
-			});
+			}
+			this.jobs.delete(job.id);
+			session.jobs.delete(job.id);
+			throw error;
+		}
 		return this.waitJob(job);
 	}
 
@@ -585,70 +655,181 @@ export class Bridge {
 		// Pi 的 ctx.executeTool 只能在模型发起的工具调用中使用，这里直接运行工具，
 		// 并像模型发起的调用一样触发扩展的钩子：tool_call 可以阻止调用或修改参数，tool_result 可以修改结果
 		job.done = (async () => {
-			await runner.emit({
-				type: "tool_execution_start",
-				toolCallId: job.id,
-				toolName: name,
-				args,
-			});
-			const outcome = await this.pi.core.runToolCall(
-				{
-					type: "toolCall",
-					id: job.id,
-					name,
-					arguments: (args ?? {}) as AgentToolCall["arguments"],
-				},
-				{
-					tools: [tool],
-					assistantMessage: undefined as never,
-					context: { messages: [], tools: [tool] },
-					signal: job.abort.signal,
-					beforeToolCall: async ({ toolCall, args }) =>
-						runner.hasHandlers("tool_call")
-							? runner.emitToolCall({
-									type: "tool_call",
-									toolName: toolCall.name,
-									toolCallId: toolCall.id,
-									input: args as Record<string, unknown>,
-								})
-							: undefined,
-					afterToolCall: async ({ toolCall, args, result, isError }) =>
-						runner.hasHandlers("tool_result")
-							? runner.emitToolResult({
-									type: "tool_result",
-									toolName: toolCall.name,
-									toolCallId: toolCall.id,
-									input: args as Record<string, unknown>,
-									content: result.content,
-									details: result.details,
-									...(result.structuredContent === undefined
-										? {}
-										: { structuredContent: result.structuredContent }),
-									isError,
-									usage: result.usage,
-								})
-							: undefined,
-				},
-			);
-			await runner.emit({
-				type: "tool_execution_end",
-				toolCallId: job.id,
-				toolName: name,
-				result: outcome.result,
-				isError: outcome.isError,
-				durationMs: outcome.durationMs,
-			});
-			const text: string[] = [];
-			const images: Image[] = [];
-			for (const block of outcome.result.content) {
-				if (block.type === "text") {
-					text.push(block.text);
-				} else {
-					images.push({ data: block.data, mimeType: block.mimeType });
+			try {
+				await runner.emit({
+					type: "tool_execution_start",
+					toolCallId: job.id,
+					toolName: name,
+					args,
+				});
+				const outcome = await this.pi.core.runToolCall(
+					{
+						type: "toolCall",
+						id: job.id,
+						name,
+						arguments: (args ?? {}) as AgentToolCall["arguments"],
+					},
+					{
+						tools: [tool],
+						assistantMessage: undefined as never,
+						context: { messages: [], tools: [tool] },
+						signal: job.abort.signal,
+						beforeToolCall: async ({ toolCall, args }) =>
+							runner.hasHandlers("tool_call")
+								? runner.emitToolCall({
+										type: "tool_call",
+										toolName: toolCall.name,
+										toolCallId: toolCall.id,
+										input: args as Record<string, unknown>,
+									})
+								: undefined,
+						afterToolCall: async ({ toolCall, args, result, isError }) =>
+							runner.hasHandlers("tool_result")
+								? runner.emitToolResult({
+										type: "tool_result",
+										toolName: toolCall.name,
+										toolCallId: toolCall.id,
+										input: args as Record<string, unknown>,
+										content: result.content,
+										details: result.details,
+										...(result.structuredContent === undefined
+											? {}
+											: { structuredContent: result.structuredContent }),
+										isError,
+										usage: result.usage,
+									})
+								: undefined,
+					},
+				);
+				await runner.emit({
+					type: "tool_execution_end",
+					toolCallId: job.id,
+					toolName: name,
+					result: outcome.result,
+					isError: outcome.isError,
+					durationMs: outcome.durationMs,
+				});
+				const text: string[] = [];
+				const images: Image[] = [];
+				for (const block of outcome.result.content) {
+					if (block.type === "text") {
+						text.push(block.text);
+					} else {
+						images.push({ data: block.data, mimeType: block.mimeType });
+					}
 				}
+				job.result = {
+					text: text.join("\n"),
+					images,
+					isError: outcome.isError,
+				};
+			} catch (error) {
+				if (!job.cancelled) {
+					job.result = {
+						text: error instanceof Error ? error.message : String(error),
+						isError: true,
+					};
+				}
+			} finally {
+				this.finish(job);
 			}
-			job.result = { text: text.join("\n"), images, isError: outcome.isError };
-		})().finally(() => this.finish(job));
+		})();
+		return this.waitJob(job);
+	}
+
+	private uploadFile({
+		sessionId,
+		path,
+		uploadUrl,
+		uploadToken,
+		maxBytes,
+		jobId,
+	}: Ops["upload_file"]["params"]): Promise<JobResult> {
+		const session = this.session(sessionId);
+		const expanded = expandHome(path);
+		const filePath = isAbsolute(expanded)
+			? resolve(expanded)
+			: resolve(session.cwd, expanded);
+		let stat: ReturnType<typeof statSync>;
+		try {
+			stat = statSync(filePath);
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code === "ENOENT" || code === "ENOTDIR") {
+				throw new Error(`文件不存在：${filePath}`);
+			}
+			throw error;
+		}
+		if (!stat.isFile()) {
+			throw new Error(`只能上传普通文件：${filePath}`);
+		}
+		if (stat.size > maxBytes) {
+			throw new Error(`文件超过 ${maxBytes / 1_000_000} MB，无法上传`);
+		}
+
+		const job = this.createJob(jobId, "upload", session);
+		const size = stat.size;
+		job.done = (async () => {
+			const stream = createReadStream(filePath);
+			const onAbort = () => stream.destroy();
+			job.abort.signal.addEventListener("abort", onAbort, { once: true });
+			try {
+				const body = Readable.toWeb(stream) as NonNullable<RequestInit["body"]>;
+				const init: RequestInit & { duplex: "half" } = {
+					method: "PUT",
+					headers: {
+						Authorization: `Bearer ${uploadToken}`,
+						"Content-Length": String(size),
+					},
+					body,
+					duplex: "half",
+					signal: job.abort.signal,
+				};
+				const response = await fetch(uploadUrl, init);
+				const responseText = await response.text();
+				if (!response.ok) {
+					let message = responseText.trim();
+					try {
+						const parsed: unknown = JSON.parse(responseText);
+						if (
+							parsed &&
+							typeof parsed === "object" &&
+							"error" in parsed &&
+							typeof parsed.error === "string" &&
+							parsed.error
+						) {
+							message = parsed.error;
+						}
+					} catch {}
+					job.result = {
+						text: message
+							? `上传失败（HTTP ${response.status}）：${message}`
+							: `上传失败（HTTP ${response.status}）`,
+						isError: true,
+					};
+				} else {
+					job.result = { text: responseText, isError: false };
+				}
+			} catch (error) {
+				if (!job.cancelled) {
+					const message =
+						error instanceof Error
+							? error.cause instanceof Error &&
+								(error.cause.message ||
+									(error.cause as NodeJS.ErrnoException).code)
+								? `${error.message}：${error.cause.message || (error.cause as NodeJS.ErrnoException).code}`
+								: error.message
+							: String(error);
+					job.result = { text: message, isError: true };
+				}
+			} finally {
+				job.abort.signal.removeEventListener("abort", onAbort);
+				if (!stream.destroyed) {
+					stream.destroy();
+				}
+				this.finish(job);
+			}
+		})();
 		return this.waitJob(job);
 	}
 
@@ -657,10 +838,7 @@ export class Bridge {
 		if (!job.finished) {
 			job.cancelled = true;
 			job.abort.abort();
-			if (job.kind === "delegate") {
-				return this.waitJob(job);
-			}
-			await job.done;
+			return this.waitJob(job);
 		}
 		return this.collect(job);
 	}
@@ -724,10 +902,14 @@ export class Bridge {
 			writeFileSync(job.logPath, job.result.text);
 		}
 		job.resultDelivered = true;
+		const images = job.result.images;
+		if (job.kind === "call") {
+			job.result = { text: "", isError: job.result.isError };
+		}
 		return {
 			...base,
 			output: text,
-			images: job.result.images,
+			images,
 			isError,
 			fullOutputPath: clipped ? job.logPath : undefined,
 		};
@@ -759,7 +941,7 @@ export class Bridge {
 	private finish(job: Job): void {
 		job.finished = true;
 		job.endedAt = Date.now();
-		if (job.kind === "delegate") {
+		if (job.kind === "delegate" || job.kind === "upload") {
 			job.session.lastUsed = job.endedAt;
 		}
 	}
@@ -781,8 +963,26 @@ export class Bridge {
 		return job;
 	}
 
-	private releaseIdleSessions(): void {
+	private sweep(): void {
 		const now = Date.now();
+		for (const job of this.jobs.values()) {
+			if (
+				job.finished &&
+				job.endedAt !== undefined &&
+				now - job.endedAt >= JOB_RETENTION_MS
+			) {
+				this.jobs.delete(job.id);
+				job.session.jobs.delete(job.id);
+			}
+		}
+		this.releaseIdleSessions(now);
+		if (now - this.lastLogSweepAt >= JOB_LOG_SWEEP_INTERVAL_MS) {
+			removeOldJobLogs();
+			this.lastLogSweepAt = now;
+		}
+	}
+
+	private releaseIdleSessions(now = Date.now()): void {
 		for (const session of this.sessions.values()) {
 			const running = [...session.jobs].some(
 				(id) => !this.jobs.get(id)?.finished,
@@ -868,11 +1068,18 @@ function toSummary(s: Skill): SkillSummary {
 	return { name: s.name, description: s.description, path: s.filePath };
 }
 
+function expandHome(input: string): string {
+	if (input === "~") {
+		return homedir();
+	}
+	if (input.startsWith("~/") || input.startsWith("~\\")) {
+		return join(homedir(), input.slice(2));
+	}
+	return input;
+}
+
 function resolveDirectory(input: string): string {
-	const path =
-		input === "~" || input.startsWith("~/")
-			? join(homedir(), input.slice(1))
-			: input;
+	const path = expandHome(input);
 	if (!isAbsolute(path)) {
 		throw new Error(`请提供绝对路径：${input}`);
 	}
@@ -894,9 +1101,11 @@ function removeOldJobLogs(): void {
 	}
 	for (const file of files) {
 		const path = join(JOBS_DIR, file);
-		if (now - statSync(path).mtimeMs > JOB_LOG_TTL_MS) {
-			rmSync(path, { force: true });
-		}
+		try {
+			if (now - statSync(path).mtimeMs > JOB_LOG_TTL_MS) {
+				rmSync(path, { force: true });
+			}
+		} catch {}
 	}
 }
 
@@ -905,16 +1114,37 @@ function describe(request: Request): string {
 		case "open_session":
 			return `打开 ${request.params.cwd}`;
 		case "run":
-			return `运行 ${request.params.command.slice(0, 200)}`;
+			return `运行 ${request.params.command.replace(/Bearer\s+\S+/gi, "Bearer ***").slice(0, 200)}`;
 		case "call":
 			return `调用 ${request.params.tool}`;
 		case "delegate":
 			return request.params.delegationId ? "委派 Pi（续接）" : "委派 Pi";
+		case "upload_file":
+			return `上传 ${request.params.path}`;
 		default:
 			return request.op;
 	}
 }
 
 export function log(message: string): void {
-	console.log(`[${new Date().toLocaleString()}] ${message}`);
+	const line = `[${new Date().toLocaleString()}] ${message}`;
+	if (process.env[SERVICE_LOG_ENV] === "1") {
+		try {
+			mkdirSync(DATA_DIR, { recursive: true });
+			try {
+				if (statSync(SERVICE_LOG).size >= SERVICE_LOG_MAX_BYTES) {
+					renameSync(SERVICE_LOG, `${SERVICE_LOG}.1`);
+				}
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+					throw error;
+				}
+			}
+			appendFileSync(SERVICE_LOG, `${line}\n`, { mode: 0o600 });
+			return;
+		} catch {
+			// 日志目录不可写或文件被占用时回退到标准输出
+		}
+	}
+	console.log(line);
 }

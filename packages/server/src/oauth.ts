@@ -128,25 +128,32 @@ const apiHandler: ExportedHandler<Env> &
 	Pick<Required<ExportedHandler<Env>>, "fetch"> = {
 	async fetch(request, env, ctx) {
 		const { props, auth } = ctx as OAuthResourceContext<AuthProps>;
-		const allowed = await registryOf(env).authorizeApp(
-			props.userId,
-			auth.clientId ?? "",
-		);
-		if (!allowed) {
-			return new Response("用户已被禁用", { status: 403 });
-		}
 		let connectorId = props.connectorId;
-		if (!connectorId) {
+		let access: DeviceAccess | null;
+		if (connectorId) {
+			const [allowed, deviceAccess] = await Promise.all([
+				registryOf(env).authorizeApp(props.userId, auth.clientId ?? ""),
+				hubOf(env, props.userId).connectorAccess(connectorId, false),
+			]);
+			if (!allowed) {
+				return new Response("用户已被禁用", { status: 403 });
+			}
+			access = deviceAccess;
+		} else {
+			const allowed = await registryOf(env).authorizeApp(
+				props.userId,
+				auth.clientId ?? "",
+			);
+			if (!allowed) {
+				return new Response("用户已被禁用", { status: 403 });
+			}
 			const legacy = await oauthOf(env).unwrapToken(auth.token);
 			if (legacy) connectorId = legacyConnectorId(legacy.grantId);
+			access = connectorId
+				? await hubOf(env, props.userId).connectorAccess(connectorId, true)
+				: null;
 		}
-		if (
-			!connectorId ||
-			(await hubOf(env, props.userId).connectorAccess(
-				connectorId,
-				!props.connectorId,
-			)) === null
-		) {
+		if (!connectorId || access === null) {
 			return new Response("请在客户端重新连接并选择允许访问的电脑。", {
 				status: 401,
 				headers: { "WWW-Authenticate": 'Bearer error="invalid_token"' },

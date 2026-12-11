@@ -276,7 +276,8 @@ function isRunning(pid: number): boolean {
 		process.kill(pid, 0);
 		return true;
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ESRCH") {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "ESRCH" || code === "EPERM") {
 			return false;
 		}
 		throw error;
@@ -345,12 +346,12 @@ function delegationResult(
 				reply?.errorMessage ||
 				status.diagnostic ||
 				`Pi 进程异常退出（${status.exit}）。`;
-		} else if (status.invalidOutput) {
-			error = "Pi 返回了无法读取的事件。";
 		} else if (reply?.stopReason === "length") {
 			error = "Pi 输出达到长度上限，结果可能不完整。";
 		} else if (reply?.stopReason !== "stop" || !text) {
-			error = reply?.errorMessage || "Pi 没有返回完整结果。";
+			error = status.invalidOutput
+				? "Pi 返回了无法读取的事件。"
+				: reply?.errorMessage || "Pi 没有返回完整结果。";
 		}
 	}
 	return {

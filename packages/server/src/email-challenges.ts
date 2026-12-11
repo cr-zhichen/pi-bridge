@@ -194,6 +194,14 @@ export class EmailChallenges {
 		this.sql.exec("DELETE FROM email_flows WHERE id = ?", id);
 	}
 
+	rollbackSend(email: string, ip: string): void {
+		this.sql.exec(
+			"DELETE FROM email_sends WHERE rowid = (SELECT max(rowid) FROM email_sends WHERE email = ? AND ip = ?)",
+			email,
+			ip,
+		);
+	}
+
 	clearSensitiveFlows(userId: string): void {
 		this.sql.exec("DELETE FROM email_flows WHERE user_id = ?", userId);
 	}

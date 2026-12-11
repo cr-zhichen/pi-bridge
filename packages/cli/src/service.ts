@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import {
+	chmodSync,
 	existsSync,
 	mkdirSync,
 	realpathSync,
@@ -8,16 +9,23 @@ import {
 } from "node:fs";
 import { homedir, tmpdir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
-import { DATA_DIR, SERVICE_LOG } from "./config.ts";
+import {
+	DATA_DIR,
+	SERVICE_ENV_FILE,
+	SERVICE_ENV_JSON,
+	SERVICE_LOG,
+	SERVICE_LOG_ENV,
+} from "./config.ts";
 
 const NAME = "pi-bridge";
 const LABEL = "dev.pi-bridge";
+const SERVICE_STDERR_LOG = join(DATA_DIR, "service-err.log");
 /** 当前运行的入口文件：从源码运行时是 main.ts，安装后是打包好的 main.js。 */
 const MAIN = realpathSync(process.argv[1] ?? "");
 
 /**
  * 开机后自动运行 pi-bridge start。
- * 使用安装时的 Node 路径和 PATH，后台运行的命令能找到和终端里一样的工具。
+ * 使用安装时的 Node 路径和环境变量，后台运行的命令能找到和终端里一样的工具和配置。
  */
 export function installService(): void {
 	mkdirSync(DATA_DIR, { recursive: true });
@@ -26,12 +34,19 @@ export function installService(): void {
 			const plist = launchdPlistPath();
 			uninstallLaunchd();
 			mkdirSync(dirname(plist), { recursive: true });
-			writeFileSync(plist, launchdPlist());
+			writeFileSync(SERVICE_STDERR_LOG, "", { flag: "a", mode: 0o600 });
+			chmodSync(SERVICE_STDERR_LOG, 0o600);
+			writeFileSync(plist, launchdPlist(), { mode: 0o600 });
+			chmodSync(plist, 0o600);
 			execFileSync("launchctl", ["bootstrap", launchdDomain(), plist]);
 			return;
 		}
 		case "linux": {
 			const unit = systemdUnitPath();
+			writeFileSync(SERVICE_ENV_FILE, formatSystemdEnv(serviceEnvironment()), {
+				mode: 0o600,
+			});
+			chmodSync(SERVICE_ENV_FILE, 0o600);
 			mkdirSync(dirname(unit), { recursive: true });
 			writeFileSync(unit, systemdUnit());
 			execFileSync("systemctl", ["--user", "daemon-reload"]);
@@ -40,6 +55,11 @@ export function installService(): void {
 			return;
 		}
 		case "win32": {
+			writeFileSync(
+				SERVICE_ENV_JSON,
+				`${JSON.stringify(serviceEnvironment(), null, "\t")}\n`,
+				{ mode: 0o600 },
+			);
 			const file = join(tmpdir(), `${NAME}-task.xml`);
 			// schtasks 只接受带字节序标记的 UTF-16 任务定义
 			writeFileSync(
@@ -80,12 +100,14 @@ export function uninstallService(): void {
 				rmSync(systemdUnitPath());
 				execFileSync("systemctl", ["--user", "daemon-reload"]);
 			}
+			rmSync(SERVICE_ENV_FILE, { force: true });
 			return;
 		case "win32":
 			if (serviceInstalled()) {
 				endWindowsTask();
 				execFileSync("schtasks", ["/Delete", "/F", "/TN", NAME]);
 			}
+			rmSync(SERVICE_ENV_JSON, { force: true });
 			return;
 	}
 }
@@ -111,12 +133,70 @@ export function serviceInstalled(): boolean {
 export function serviceLogHint(): string | undefined {
 	switch (process.platform) {
 		case "darwin":
+		case "win32":
 			return SERVICE_LOG;
 		case "linux":
 			return `journalctl --user -u ${NAME}`;
 		default:
 			return undefined;
 	}
+}
+
+export function serviceInstallHint(): string | undefined {
+	if (process.platform !== "linux") {
+		return undefined;
+	}
+	const username = userInfo().username;
+	try {
+		const linger = execFileSync(
+			"loginctl",
+			["show-user", username, "-p", "Linger", "--value"],
+			{ encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+		).trim();
+		if (linger === "no") {
+			return `当前用户未开启后台常驻，退出 SSH 或未登录时服务会停止。如需持续运行，请执行：loginctl enable-linger ${username}`;
+		}
+	} catch {
+		// loginctl 不可用或当前环境不支持 linger 查询
+	}
+	return undefined;
+}
+
+/** 收集安装后台服务时要保留的环境变量。 */
+export function serviceEnvironment(
+	env: NodeJS.ProcessEnv = process.env,
+	platform: NodeJS.Platform = process.platform,
+): Record<string, string> {
+	const result: Record<string, string> = {};
+	for (const [key, value] of Object.entries(env)) {
+		if (
+			typeof value !== "string" ||
+			!isValidEnvKey(key) ||
+			value.includes("\0")
+		) {
+			continue;
+		}
+		result[key] = value;
+	}
+	if (platform === "darwin" && !result.LANG && !result.LC_ALL) {
+		result.LANG = "en_US.UTF-8";
+	}
+	if (platform === "darwin" || platform === "win32") {
+		result[SERVICE_LOG_ENV] = "1";
+	} else {
+		delete result[SERVICE_LOG_ENV];
+	}
+	return result;
+}
+
+function isValidEnvKey(key: string): boolean {
+	return (
+		key.length > 0 &&
+		!key.includes("=") &&
+		!key.includes("\0") &&
+		!key.includes("\n") &&
+		!key.includes("\r")
+	);
 }
 
 function launchdPlistPath(): string {
@@ -137,10 +217,23 @@ function uninstallLaunchd(): void {
 	}
 }
 
-function launchdPlist(): string {
-	const args = [process.execPath, MAIN, "start"]
+export function launchdPlist(
+	env = serviceEnvironment(),
+	execPath = process.execPath,
+	mainPath = MAIN,
+): string {
+	const args = [execPath, mainPath, "start"]
 		.map((arg) => `\t\t<string>${escapeXml(arg)}</string>`)
 		.join("\n");
+	const envEntries = Object.entries(env)
+		.map(
+			([key, value]) =>
+				`\t\t<key>${escapeXml(key)}</key>\n\t\t<string>${escapeXml(value)}</string>`,
+		)
+		.join("\n");
+	const envBlock = envEntries
+		? `\t<dict>\n${envEntries}\n\t</dict>`
+		: "\t<dict/>";
 	return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -152,10 +245,7 @@ function launchdPlist(): string {
 ${args}
 	</array>
 	<key>EnvironmentVariables</key>
-	<dict>
-		<key>PATH</key>
-		<string>${escapeXml(process.env.PATH ?? "")}</string>
-	</dict>
+${envBlock}
 	<key>RunAtLoad</key>
 	<true/>
 	<key>KeepAlive</key>
@@ -163,10 +253,8 @@ ${args}
 		<key>SuccessfulExit</key>
 		<false/>
 	</dict>
-	<key>StandardOutPath</key>
-	<string>${escapeXml(SERVICE_LOG)}</string>
 	<key>StandardErrorPath</key>
-	<string>${escapeXml(SERVICE_LOG)}</string>
+	<string>${escapeXml(SERVICE_STDERR_LOG)}</string>
 </dict>
 </plist>
 `;
@@ -176,14 +264,47 @@ function systemdUnitPath(): string {
 	return join(homedir(), ".config", "systemd", "user", `${NAME}.service`);
 }
 
-function systemdUnit(): string {
+export function formatSystemdEnv(env: Record<string, string>): string {
+	const lines = Object.entries(env).map(
+		([key, value]) => `${key}="${escapeSystemdEnvValue(value)}"`,
+	);
+	return lines.length > 0 ? `${lines.join("\n")}\n` : "";
+}
+
+function escapeSystemdEnvValue(value: string): string {
+	// systemd EnvironmentFile 在双引号内原生保留换行，只转义反斜杠和双引号
+	return value
+		.replaceAll("\\", "\\\\")
+		.replaceAll('"', '\\"')
+		.replaceAll("\r\n", "\n")
+		.replaceAll("\r", "\n");
+}
+
+/** 用于 systemd ExecStart 双引号参数：转义 % specifier、反斜杠与双引号。 */
+export function escapeSystemdArg(value: string): string {
+	return value
+		.replaceAll("%", "%%")
+		.replaceAll("\\", "\\\\")
+		.replaceAll('"', '\\"');
+}
+
+/** 用于 systemd EnvironmentFile 路径：只展开 % specifier，不反转义引号和反斜杠。 */
+export function escapeSystemdPath(path: string): string {
+	return path.replaceAll("%", "%%");
+}
+
+export function systemdUnit(
+	execPath = process.execPath,
+	mainPath = MAIN,
+	envFile = SERVICE_ENV_FILE,
+): string {
 	return `[Unit]
 Description=pi-bridge
 After=network-online.target
 
 [Service]
-ExecStart="${process.execPath}" "${MAIN}" start
-Environment="PATH=${process.env.PATH ?? ""}"
+ExecStart="${escapeSystemdArg(execPath)}" "${escapeSystemdArg(mainPath)}" start
+EnvironmentFile=${escapeSystemdPath(envFile)}
 Restart=on-failure
 RestartSec=10
 
@@ -227,7 +348,7 @@ function windowsTask(): string {
 		"System32",
 		"conhost.exe",
 	);
-	const args = `--headless "${process.execPath}" "${MAIN}" start`;
+	const args = `--headless "${process.execPath}" "${MAIN}" start --service`;
 	return `<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo><Description>pi-bridge</Description></RegistrationInfo>
@@ -242,6 +363,7 @@ function windowsTask(): string {
     <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <RestartOnFailure><Interval>PT1M</Interval><Count>3</Count></RestartOnFailure>
     <Enabled>true</Enabled>
   </Settings>
   <Actions Context="Author">

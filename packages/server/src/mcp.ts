@@ -5,6 +5,7 @@ import {
 } from "@modelcontextprotocol/server";
 import * as z from "zod";
 import pkg from "../package.json" with { type: "json" };
+import { platformName } from "./page.ts";
 import {
 	type Capabilities,
 	type JobResult,
@@ -18,21 +19,25 @@ import { hubOf } from "./stubs.ts";
 import {
 	createUpload,
 	expireFile,
+	expireUploadSlot,
 	getDownloadLink,
 	TRANSFER_ID_PATTERN,
 } from "./transfers.ts";
-import type { Result } from "./user-hub.ts";
+import type { Result, UserHub } from "./user-hub.ts";
 
 const WAIT_SECONDS = WAIT_MS / 1000;
+const FILE_NAME_PATTERN = /^[^/\\\p{Cc}]+$/u;
+const SESSION_ID = z.string().describe("open_session 返回的 session_id");
 
 const INSTRUCTIONS = `pi-bridge 让你在用户的电脑上读写文件、运行命令，并使用电脑上 Pi 已安装的工具和 Skills。
 
-1. 操作电脑前，先调用 open_session 打开目录，需要 session_id 时使用它返回的值。
+1. 操作电脑前，先调用 open_session 打开目录，需要 session_id 时使用它返回的值；有多台电脑或不确定电脑名称时，可先调用 list_devices 查看。
 2. open_session 会列出该目录适用的项目说明文件（如 AGENTS.md），开始工作前先用 call 调用 read 读取它们。
 3. open_session 还会列出电脑上可用的 Skills。任务符合某个 Skill 的描述时，先用 call 调用 read 读取它的 SKILL.md，再按说明操作。
 4. 运行命令用 run；读取、搜索、修改文件用 call 调用 read、grep、find、ls、edit、write。
 5. list_capabilities 列出扩展和 MCP 服务器提供的其他工具。
-6. 用户允许当前任务使用 Pi 时，可以用 delegate 委派；找回以前的委派用 list_delegations，续接时把相应的 delegation_id 传给 delegate。delegate 默认非阻塞，提交后立即返回 job_id（如需阻塞等待最多 ${WAIT_SECONDS} 秒可传 wait: true）；run 和 call 最多等待约 ${WAIT_SECONDS} 秒，未完成时返回 job_id。之后用 wait 查看状态、进度或结果（默认立即返回，不阻塞；需要等待时传 wait_seconds），用 cancel 停止。对于耗时较长的委派，不要连续循环调用 wait：如果当前环境支持定时任务，建议设定定时任务按 job_id 定期检查；否则直接告知用户任务已启动并附带 job_id，待用户稍后让你查询。`;
+6. 需要把电脑上的文件发给用户时，用 upload_file 上传并获取临时下载链接；之后可用 get_download_link 获取新链接，用完后可用 expire_file 删除。
+7. 用户允许当前任务使用 Pi 时，可以用 delegate 委派；找回以前的委派用 list_delegations，续接时把相应的 delegation_id 传给 delegate。delegate 默认非阻塞，提交后立即返回 job_id（如需阻塞等待最多 ${WAIT_SECONDS} 秒可传 wait: true）；run、call 和 upload_file 最多等待约 ${WAIT_SECONDS} 秒，未完成时返回 job_id。之后用 wait 查看状态、进度或结果（默认立即返回，不阻塞；需要等待时传 wait_seconds），用 cancel 停止。对于耗时较长的委派，不要连续循环调用 wait：如果当前环境支持定时任务，建议设定定时任务按 job_id 定期检查；否则直接告知用户任务已启动并附带 job_id，待用户稍后让你查询。`;
 
 export function handleMcp(
 	request: Request,
@@ -57,10 +62,13 @@ function buildServer(
 		{ instructions: INSTRUCTIONS },
 	);
 	const hub = hubOf(env, userId);
-	const sessionId = z.string().describe("open_session 返回的 session_id");
-	const jobId = z.string().describe("run、call 或 delegate 返回的 job_id");
+	const jobId = z
+		.string()
+		.describe("run、call、delegate 或 upload_file 返回的 job_id");
 
-	async function forward<K extends Exclude<OpName, "open_session">>(
+	async function forward<
+		K extends Exclude<OpName, "open_session" | "upload_file">,
+	>(
 		op: K,
 		params: Omit<Ops[K]["params"], "jobId"> | Ops[K]["params"],
 	): Promise<Result<Ops[K]["result"]>> {
@@ -70,6 +78,36 @@ function buildServer(
 			params as { sessionId: string } | { jobId: string },
 		)) as Result<Ops[K]["result"]>;
 	}
+
+	server.registerTool(
+		"list_devices",
+		{
+			title: "列出可访问的电脑",
+			description:
+				"列出当前连接器可访问的电脑名称、在线状态和系统平台。有多台电脑或不确定电脑名称时，先调用它再调用 open_session。",
+			inputSchema: z.object({}),
+			annotations: { readOnlyHint: true, openWorldHint: false },
+		},
+		async () => {
+			const devices = await hub.listAllowedDevices(connectorId);
+			if (devices === null) {
+				return errorResult("此连接器已失效，请在客户端重新连接。");
+			}
+			if (devices.length === 0) {
+				return textResult(
+					"当前没有可访问的电脑，请在账号页添加电脑并授权此连接器。",
+				);
+			}
+			return textResult(
+				devices
+					.map(
+						(d) =>
+							`- ${d.name}（${d.online ? "在线" : "离线"}${d.platform ? `，${platformName(d.platform)}` : ""}）`,
+					)
+					.join("\n"),
+			);
+		},
+	);
 
 	server.registerTool(
 		"open_session",
@@ -149,7 +187,7 @@ function buildServer(
 			description:
 				"列出可以通过 call 调用的工具和可用的 Skills。传入 tools 时只返回这些工具，并附带参数定义。",
 			inputSchema: z.object({
-				session_id: sessionId,
+				session_id: SESSION_ID,
 				tools: z
 					.array(z.string())
 					.optional()
@@ -181,9 +219,12 @@ function buildServer(
 - write { path, content }：创建或覆盖文件
 其他工具（扩展和 MCP 服务器提供的）用 list_capabilities 查看名称和参数。最多等待约 ${WAIT_SECONDS} 秒，未完成时返回 job_id。`,
 			inputSchema: z.object({
-				session_id: sessionId,
+				session_id: SESSION_ID,
 				tool: z.string().describe("工具名称"),
-				args: z.record(z.string(), z.unknown()).describe("工具参数"),
+				args: z
+					.record(z.string(), z.unknown())
+					.default({})
+					.describe("工具参数"),
 			}),
 			annotations: { destructiveHint: true, openWorldHint: true },
 		},
@@ -197,7 +238,7 @@ function buildServer(
 			title: "运行命令",
 			description: `在会话目录中用 shell 运行命令。最多等待约 ${WAIT_SECONDS} 秒：命令结束时返回输出和退出码；未结束时返回已有输出和 job_id，用 wait 继续获取。输出过长时只保留开头和结尾，并给出完整输出的文件路径。`,
 			inputSchema: z.object({
-				session_id: sessionId,
+				session_id: SESSION_ID,
 				command: z.string().describe("要运行的命令"),
 			}),
 			annotations: { destructiveHint: true, openWorldHint: true },
@@ -211,7 +252,7 @@ function buildServer(
 		{
 			title: "列出 Pi 模型",
 			description: "列出当前会话可选的 Pi 模型和各自支持的思考等级。",
-			inputSchema: z.object({ session_id: sessionId }),
+			inputSchema: z.object({ session_id: SESSION_ID }),
 			annotations: { readOnlyHint: true, openWorldHint: true },
 		},
 		async ({ session_id }) => {
@@ -239,7 +280,7 @@ function buildServer(
 			description:
 				"列出当前电脑、当前目录的近期 Pi 委派，按最近更新时间排序，包含任务开头和可用于续接的 delegation_id。用户想继续之前的委派、当前对话中又没有委派 ID 时使用。无法确定要续接哪一条时，先请用户选择。",
 			inputSchema: z.object({
-				session_id: sessionId,
+				session_id: SESSION_ID,
 				limit: z.number().int().min(1).max(20).default(5),
 			}),
 			annotations: { readOnlyHint: true, openWorldHint: false },
@@ -272,7 +313,7 @@ function buildServer(
 			title: "委派任务给 Pi",
 			description: `在会话目录中把任务交给 Pi 执行，仅在用户允许或要求使用 Pi 时调用。不传 delegation_id 时会在全新独立会话中执行（Pi 看不到当前聊天上下文，需在 task 中提供完整背景、目标和约束）；需要基于之前某次委派继续追问或补充修改时，可自主传入它返回的 delegation_id 以复用上下文。默认非阻塞：提交后立即返回 job_id，不阻塞等待（仅对预期很快完成的任务可传 wait: true，最多等约 ${WAIT_SECONDS} 秒）。拿到 job_id 后不要连续循环调用 wait：若当前环境支持定时任务，建议设定定时任务用 wait 查询进度或结果；否则直接告知用户任务已启动并附带 job_id，等用户稍后再查。`,
 			inputSchema: z.object({
-				session_id: sessionId,
+				session_id: SESSION_ID,
 				task: z.string().trim().min(1).describe("交给 Pi 的任务描述"),
 				delegation_id: z
 					.string()
@@ -350,19 +391,28 @@ function buildServer(
 		"cancel",
 		{
 			title: "停止任务",
-			description: "停止 run、call 或 delegate 的任务。",
+			description: "停止 run、call、delegate 或 upload_file 的任务。",
 			inputSchema: z.object({ job_id: jobId }),
 			annotations: { destructiveHint: false, openWorldHint: false },
 		},
 		async ({ job_id }) => jobResult(await forward("cancel", { jobId: job_id })),
 	);
 
-	registerTransferTools(server, env.TRANSFER_FILES, origin, userId);
+	registerTransferTools(
+		server,
+		hub,
+		connectorId,
+		env.TRANSFER_FILES,
+		origin,
+		userId,
+	);
 	return server;
 }
 
 function registerTransferTools(
 	server: McpServer,
+	hub: DurableObjectStub<UserHub>,
+	connectorId: string,
 	bucket: R2Bucket,
 	origin: string,
 	userId: string,
@@ -370,29 +420,73 @@ function registerTransferTools(
 	const fileId = z
 		.string()
 		.regex(TRANSFER_ID_PATTERN)
-		.describe("create_upload 返回的 file_id");
+		.describe("upload_file 返回的 file_id");
 
 	server.registerTool(
-		"create_upload",
+		"upload_file",
 		{
-			title: "申请上传临时文件",
-			description:
-				"为一个文件申请临时上传地址和令牌。按结果中的用法发送文件，上传成功后可获取下载链接。",
+			title: "上传本机文件",
+			description: `将会话对应电脑上的本地文件上传到临时存储并返回下载链接（最大 50 MB，链接 10 分钟有效，文件保留 24 小时）。最多等待约 ${WAIT_SECONDS} 秒，未完成时返回 job_id，用 wait 查看结果或用 cancel 停止。`,
 			inputSchema: z.object({
+				session_id: SESSION_ID,
+				path: z
+					.string()
+					.trim()
+					.min(1)
+					.describe(
+						"电脑上要上传的文件路径，支持相对会话目录的路径或绝对路径，可用 ~ 表示用户主目录",
+					),
 				file_name: z
 					.string()
 					.trim()
 					.min(1)
 					.max(255)
-					.regex(/^[^/\\\p{Cc}]+$/u)
-					.describe("含扩展名的文件名"),
+					.regex(FILE_NAME_PATTERN)
+					.optional()
+					.describe("下载时显示的文件名（含扩展名），省略时使用原文件名"),
 			}),
 			annotations: { destructiveHint: false, openWorldHint: false },
 		},
-		async ({ file_name }) =>
-			textResult(
-				JSON.stringify(await createUpload(bucket, origin, userId, file_name)),
-			),
+		async ({ session_id, path, file_name }) => {
+			const derivedName =
+				file_name ?? path.split(/[/\\]/).filter(Boolean).at(-1) ?? "";
+			if (
+				derivedName.length < 1 ||
+				derivedName.length > 255 ||
+				!FILE_NAME_PATTERN.test(derivedName)
+			) {
+				return errorResult(
+					"无法确定有效的文件名，请通过 file_name 参数指定含扩展名的文件名",
+				);
+			}
+			const upload = await createUpload(bucket, origin, userId, derivedName);
+			const result = await hub.uploadFile(connectorId, {
+				sessionId: session_id,
+				path,
+				uploadUrl: upload.upload_url,
+				uploadToken: upload.upload_token,
+				maxBytes: upload.max_bytes,
+			});
+			if (!result.ok) {
+				if (!result.sent) {
+					await expireUploadSlot(bucket, userId, upload.file_id);
+				}
+				return errorResult(result.error);
+			}
+			const job = result.result;
+			if ("fallback" in job) {
+				return textResult(
+					JSON.stringify({
+						...upload,
+						instructions: `当前电脑的 pi-bridge 版本较旧，不支持直接上传（建议运行 pi-bridge update）。${upload.instructions}`,
+					}),
+				);
+			}
+			if (job.status === "done" && (job.isError || job.cancelled)) {
+				await expireUploadSlot(bucket, userId, upload.file_id);
+			}
+			return jobResult({ ok: true, result: job });
+		},
 	);
 
 	server.registerTool(
@@ -468,6 +562,9 @@ function jobResult(result: Result<JobResult>): CallToolResult {
 function formatStatus(job: JobResult): string {
 	const seconds = Math.round(job.elapsedMs / 1000);
 	if (job.status === "running") {
+		if (job.kind === "upload") {
+			return `正在上传（已用时 ${seconds} 秒），job_id: ${job.jobId}。可用 wait 查看结果，或用 cancel 停止。`;
+		}
 		return job.kind === "delegate"
 			? `正在后台运行（已运行 ${seconds} 秒），job_id: ${job.jobId}。可用 wait 查询进度或结果，或用 cancel 停止。`
 			: `仍在运行（已运行 ${seconds} 秒），job_id: ${job.jobId}。用 wait 获取后续输出，或用 cancel 停止。`;
@@ -477,6 +574,11 @@ function formatStatus(job: JobResult): string {
 	}
 	if (job.kind === "run") {
 		return `已结束，退出码 ${job.exitCode ?? "无"}（用时 ${seconds} 秒）。`;
+	}
+	if (job.kind === "upload") {
+		return job.isError
+			? `上传失败（用时 ${seconds} 秒）。`
+			: `上传完成（用时 ${seconds} 秒）。`;
 	}
 	return job.isError
 		? `任务失败（用时 ${seconds} 秒）。`

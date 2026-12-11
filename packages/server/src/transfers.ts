@@ -40,7 +40,7 @@ export async function createUpload(
 		expires_at: new Date(slot.uploaded.getTime() + TOKEN_TTL_MS).toISOString(),
 		max_bytes: TRANSFER_MAX_BYTES,
 		instructions:
-			"向 upload_url 发 PUT 请求，请求头为 Authorization: Bearer <upload_token> 和 Content-Length: <文件字节数>。请求体直接发送原始文件，例如用 curl --upload-file <文件路径> 并加上 Authorization 请求头。上传成功后从 JSON 响应取 download_url。请勿把上传令牌转发给接收方。",
+			"向 upload_url 发 PUT 请求，请求头为 Authorization: Bearer <upload_token> 和 Content-Length: <文件字节数>。请求体直接发送原始文件，例如用 curl --upload-file <文件路径>（Windows PowerShell 请使用 curl.exe --upload-file <文件路径>）并加上 Authorization 请求头。上传成功后从 JSON 响应取 download_url。请勿把上传令牌转发给接收方。",
 	};
 }
 
@@ -71,6 +71,25 @@ export async function expireFile(
 	const key = objectKey(fileId);
 	const file = await bucket.head(key);
 	if (file?.customMetadata?.userId !== userId) {
+		return false;
+	}
+	await bucket.delete(key);
+	return true;
+}
+
+/** 仅删除尚未完成上传的占位槽，避免误删已经上传完成的文件。 */
+export async function expireUploadSlot(
+	bucket: R2Bucket,
+	userId: string,
+	fileId: string,
+): Promise<boolean> {
+	const key = objectKey(fileId);
+	const file = await bucket.head(key);
+	if (
+		file?.customMetadata?.userId !== userId ||
+		!file.customMetadata?.tokenHash ||
+		file.customMetadata?.downloadSecret
+	) {
 		return false;
 	}
 	await bucket.delete(key);
@@ -122,7 +141,7 @@ async function upload(
 		!tokenHash ||
 		slot.uploaded.getTime() + TOKEN_TTL_MS <= Date.now() ||
 		(await hashToken(token)) !== tokenHash ||
-		!(await registryOf(env).isRetainedUser(userId))
+		!(await registryOf(env).isActiveUser(userId))
 	) {
 		return jsonError("上传令牌无效、已使用或已过期，请重新申请上传", 403);
 	}
@@ -217,7 +236,7 @@ async function download(env: Env, url: URL, fileId: string): Promise<Response> {
 			encoder.encode(signature),
 			encoder.encode(await signDownload(secret, expires)),
 		) ||
-		!(await registryOf(env).isRetainedUser(userId))
+		!(await registryOf(env).isActiveUser(userId))
 	) {
 		return notFound();
 	}

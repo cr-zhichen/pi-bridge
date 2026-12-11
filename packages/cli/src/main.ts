@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { existsSync, readFileSync } from "node:fs";
 import { createInterface } from "node:readline/promises";
 import { parseArgs } from "node:util";
 import pkg from "../package.json" with { type: "json" };
@@ -11,6 +12,8 @@ import {
 	defaultDeviceName,
 	loadConfig,
 	newDeviceId,
+	SERVICE_ENV_JSON,
+	SERVICE_LOG_ENV,
 	saveConfig,
 } from "./config.ts";
 import { connect, fetchDevices } from "./connection.ts";
@@ -18,6 +21,7 @@ import { findPi, loadPi, piProblem } from "./pi.ts";
 import {
 	installService,
 	serviceInstalled,
+	serviceInstallHint,
 	serviceLogHint,
 	uninstallService,
 } from "./service.ts";
@@ -47,6 +51,7 @@ const { values, positionals } = parseArgs({
 	allowPositionals: true,
 	options: {
 		name: { type: "string" },
+		service: { type: "boolean" },
 		help: { type: "boolean", short: "h" },
 		version: { type: "boolean", short: "v" },
 	},
@@ -55,7 +60,13 @@ const { values, positionals } = parseArgs({
 try {
 	await main(positionals);
 } catch (error) {
-	console.error(error instanceof Error ? error.message : error);
+	const message = error instanceof Error ? error.message : String(error);
+	if (values.service || process.env[SERVICE_LOG_ENV] === "1") {
+		process.env[SERVICE_LOG_ENV] = "1";
+		log(message);
+	} else {
+		console.error(message);
+	}
 	process.exitCode = 1;
 }
 
@@ -176,11 +187,16 @@ async function rename([name]: string[]): Promise<void> {
 }
 
 async function start(): Promise<void> {
+	if (values.service) {
+		process.env[SERVICE_LOG_ENV] = "1";
+		loadServiceEnv();
+		process.env[SERVICE_LOG_ENV] = "1";
+	}
 	const config = requireConfig();
 	const pi = findPi();
 	const problem = piProblem(pi);
 	if (problem || !pi) {
-		// macOS、Linux 的后台服务以失败退出后会被系统重新启动，安装或升级 Pi 后自动恢复
+		// 后台服务以失败退出后会被系统重新启动，安装或升级 Pi 后自动恢复
 		log(problem ?? "");
 		process.exitCode = 1;
 		return;
@@ -188,11 +204,15 @@ async function start(): Promise<void> {
 	const bridge = new Bridge(config.deviceId, await loadPi(pi));
 	log(`使用 Pi ${pi.version}`);
 	let stopping = false;
+	let disconnect: (() => void) | undefined;
+	let updateTimer: ReturnType<typeof setInterval> | undefined;
 	const stop = async () => {
 		if (stopping) {
 			return;
 		}
 		stopping = true;
+		disconnect?.();
+		clearInterval(updateTimer);
 		await bridge.shutdown();
 		process.exit(0);
 	};
@@ -201,9 +221,32 @@ async function start(): Promise<void> {
 	if (process.platform !== "win32") {
 		process.on("SIGHUP", stop);
 	}
-	connect(config, bridge, stop);
+	disconnect = connect(config, bridge, stop);
 	void notifyUpdate();
-	setInterval(notifyUpdate, UPDATE_CHECK_INTERVAL_MS);
+	updateTimer = setInterval(notifyUpdate, UPDATE_CHECK_INTERVAL_MS);
+}
+
+/** 加载后台服务保存的环境变量（用于 Windows 计划任务）。 */
+function loadServiceEnv(): void {
+	if (!existsSync(SERVICE_ENV_JSON)) {
+		return;
+	}
+	try {
+		const raw: unknown = JSON.parse(readFileSync(SERVICE_ENV_JSON, "utf8"));
+		if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+			log(`无法读取后台服务环境变量：${SERVICE_ENV_JSON} 格式无效`);
+			return;
+		}
+		for (const [key, value] of Object.entries(raw)) {
+			if (typeof value === "string") {
+				process.env[key] = value;
+			}
+		}
+	} catch (error) {
+		log(
+			`读取后台服务环境变量失败：${error instanceof Error ? error.message : String(error)}`,
+		);
+	}
 }
 
 async function notifyUpdate(): Promise<void> {
@@ -240,9 +283,13 @@ function service(action: string | undefined): void {
 		}
 		installService();
 		const logs = serviceLogHint();
+		const hint = serviceInstallHint();
 		console.log("已设置为开机后自动在后台运行，现在已经启动");
 		if (logs) {
 			console.log(`查看运行日志：${logs}`);
+		}
+		if (hint) {
+			console.log(hint);
 		}
 	} else if (action === "uninstall") {
 		uninstallService();

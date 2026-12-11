@@ -8,6 +8,7 @@ import {
 	deviceIdOf,
 	FEATURES,
 	type Feature,
+	type JobResult,
 	type OpName,
 	type Ops,
 	PROTOCOL_VERSION,
@@ -213,7 +214,16 @@ export class UserHub extends DurableObject<Env> {
 		this.touch(ws);
 	}
 
-	webSocketClose(ws: WebSocket): void {
+	webSocketClose(ws: WebSocket, code: number, reason: string): void {
+		try {
+			if (code === 1000 || (code >= 3000 && code <= 4999)) {
+				ws.close(code, reason);
+			} else {
+				ws.close();
+			}
+		} catch {
+			// 连接已关闭
+		}
 		this.disconnected(ws);
 	}
 
@@ -235,6 +245,14 @@ export class UserHub extends DurableObject<Env> {
 				keyId: row.key_id ?? undefined,
 				delegationEnabled: row.delegation_enabled === 1,
 			}));
+	}
+
+	listAllowedDevices(connectorId: string): DeviceInfo[] | null {
+		const access = this.connectorAccess(connectorId);
+		if (!access) return null;
+		return this.listDevices().filter(
+			(d) => access.mode === "all" || access.deviceIds.includes(d.id),
+		);
 	}
 
 	listConnectorAccess(): Record<string, DeviceAccess | null> {
@@ -419,7 +437,7 @@ export class UserHub extends DurableObject<Env> {
 	 */
 	async forward(
 		connectorId: string,
-		op: Exclude<OpName, "open_session">,
+		op: Exclude<OpName, "open_session" | "upload_file">,
 		params: { sessionId: string } | { jobId: string },
 	): Promise<Result<unknown>> {
 		const id = "sessionId" in params ? params.sessionId : params.jobId;
@@ -438,6 +456,44 @@ export class UserHub extends DurableObject<Env> {
 			);
 		}
 		return this.request(connectorId, deviceId, op, params);
+	}
+
+	async uploadFile(
+		connectorId: string,
+		params: {
+			sessionId: string;
+			path: string;
+			uploadUrl: string;
+			uploadToken: string;
+			maxBytes: number;
+		},
+	): Promise<
+		| { ok: true; result: JobResult | { fallback: true } }
+		| { ok: false; error: string; sent: boolean }
+	> {
+		const deviceId = deviceIdOf(params.sessionId);
+		if (!deviceId) {
+			return { ok: false, error: `ID 无效：${params.sessionId}`, sent: false };
+		}
+		const resolved = await this.resolveSocket(connectorId, deviceId);
+		if (!resolved.ok) {
+			return { ...resolved, sent: false };
+		}
+		const { socket, startedAt } = resolved.result;
+		if (!this.hasFeature(socket, "upload_file")) {
+			return { ok: true, result: { fallback: true } };
+		}
+		const jobId = `${deviceId}.${randomId(6)}`;
+		const result = (await this.sendRequest(
+			socket,
+			connectorId,
+			deviceId,
+			"upload_file",
+			{ ...params, jobId },
+			startedAt,
+			`设备连接中断，上传可能仍在进行。设备重新连接后可以用 wait 查看结果，或用 cancel 停止。job_id: ${jobId}`,
+		)) as Result<JobResult>;
+		return result.ok ? result : { ...result, sent: true };
 	}
 
 	private delegationEnabled(deviceId: string): boolean {
@@ -522,6 +578,33 @@ export class UserHub extends DurableObject<Env> {
 		params: unknown,
 		lostError = "设备连接中断或没有响应，请稍后重试",
 	): Promise<Result<unknown>> {
+		const resolved = await this.resolveSocket(connectorId, deviceId);
+		if (!resolved.ok) {
+			return resolved;
+		}
+		const usesDelegation =
+			op === "delegate" || op === "list_models" || op === "list_delegations";
+		if (usesDelegation && !this.delegationEnabled(deviceId)) {
+			return {
+				ok: false,
+				error: "这台电脑未开启 Pi 委派。请在账号页的「我的电脑」中开启。",
+			};
+		}
+		return this.sendRequest(
+			resolved.result.socket,
+			connectorId,
+			deviceId,
+			op,
+			params,
+			resolved.result.startedAt,
+			lostError,
+		);
+	}
+
+	private async resolveSocket(
+		connectorId: string,
+		deviceId: string,
+	): Promise<Result<{ socket: WebSocket; startedAt: number }>> {
 		if (!this.canAccessDevice(connectorId, deviceId)) {
 			return { ok: false, error: DEVICE_NOT_ALLOWED };
 		}
@@ -548,15 +631,18 @@ export class UserHub extends DurableObject<Env> {
 				return { ok: false, error: DEVICE_NOT_ALLOWED };
 			}
 		}
-		const usesDelegation =
-			op === "delegate" || op === "list_models" || op === "list_delegations";
-		if (usesDelegation && !this.delegationEnabled(deviceId)) {
-			return {
-				ok: false,
-				error: "这台电脑未开启 Pi 委派。请在账号页的「我的电脑」中开启。",
-			};
-		}
-		const socket = ws;
+		return { ok: true, result: { socket: ws, startedAt } };
+	}
+
+	private async sendRequest(
+		socket: WebSocket,
+		connectorId: string,
+		deviceId: string,
+		op: OpName,
+		params: unknown,
+		startedAt: number,
+		lostError: string,
+	): Promise<Result<unknown>> {
 		const id = crypto.randomUUID();
 		const payload = JSON.stringify({ type: "request", id, op, params });
 		const canResend = this.hasFeature(socket, "dedup");
