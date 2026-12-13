@@ -5,7 +5,9 @@ import {
 	escapeSystemdArg,
 	escapeSystemdPath,
 	formatSystemdEnv,
+	isWindowsTaskRunningOutput,
 	launchdPlist,
+	restartService,
 	serviceEnvironment,
 	systemdUnit,
 } from "./service.ts";
@@ -119,4 +121,85 @@ test("launchdPlist 对路径和环境变量进行 XML 转义且使用独立 stde
 	assert.ok(plist.includes("<string>a&amp;b&lt;c&gt;&quot;d&quot;</string>"));
 	assert.ok(!plist.includes("<key>StandardOutPath</key>"));
 	assert.ok(plist.includes("service-err.log</string>"));
+});
+
+test("restartService 在服务未安装或不支持的平台上报错", () => {
+	assert.throws(
+		() => restartService({ platform: "linux", installed: false }),
+		/尚未开启开机自动运行/,
+	);
+	assert.throws(
+		() => restartService({ platform: "freebsd", installed: true }),
+		/暂不支持在 freebsd 上重启后台服务/,
+	);
+});
+
+test("restartService 按平台执行重启命令并忽略停止时的未运行错误", () => {
+	const darwinCalls: [string, readonly string[]][] = [];
+	restartService({
+		platform: "darwin",
+		installed: true,
+		domain: "gui/501",
+		plistPath: "/tmp/dev.pi-bridge.plist",
+		exec: (file, args) => {
+			darwinCalls.push([file, args]);
+			if (args[0] === "bootout") {
+				throw new Error("not loaded");
+			}
+		},
+	});
+	assert.deepEqual(darwinCalls, [
+		["launchctl", ["bootout", "gui/501/dev.pi-bridge"]],
+		["launchctl", ["bootstrap", "gui/501", "/tmp/dev.pi-bridge.plist"]],
+	]);
+
+	const linuxCalls: [string, readonly string[]][] = [];
+	restartService({
+		platform: "linux",
+		installed: true,
+		exec: (file, args) => {
+			linuxCalls.push([file, args]);
+		},
+	});
+	assert.deepEqual(linuxCalls, [
+		["systemctl", ["--user", "restart", "pi-bridge.service"]],
+	]);
+
+	const winCalls: [string, readonly string[]][] = [];
+	let queryCount = 0;
+	let sleeps = 0;
+	restartService({
+		platform: "win32",
+		installed: true,
+		waitPollMs: 1,
+		waitMaxAttempts: 5,
+		sleep: () => {
+			sleeps++;
+		},
+		exec: (file, args) => {
+			winCalls.push([file, args]);
+			if (args[0] === "/End") {
+				throw new Error("not running");
+			}
+			if (args[0] === "/Query") {
+				queryCount++;
+				return queryCount === 1
+					? '"\\pi-bridge","N/A","Running"'
+					: '"\\pi-bridge","N/A","Ready"';
+			}
+			return "";
+		},
+	});
+	assert.equal(sleeps, 1);
+	assert.deepEqual(winCalls, [
+		["schtasks", ["/End", "/TN", "pi-bridge"]],
+		["schtasks", ["/Query", "/TN", "pi-bridge", "/FO", "CSV", "/NH"]],
+		["schtasks", ["/Query", "/TN", "pi-bridge", "/FO", "CSV", "/NH"]],
+		["schtasks", ["/Run", "/TN", "pi-bridge"]],
+	]);
+	assert.equal(
+		isWindowsTaskRunningOutput('"\\pi-bridge","N/A","正在运行"'),
+		true,
+	);
+	assert.equal(isWindowsTaskRunningOutput('"\\pi-bridge","N/A","就绪"'), false);
 });

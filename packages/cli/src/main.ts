@@ -20,6 +20,7 @@ import { connect, fetchDevices } from "./connection.ts";
 import { findPi, loadPi, piProblem } from "./pi.ts";
 import {
 	installService,
+	restartService,
 	serviceInstalled,
 	serviceInstallHint,
 	serviceLogHint,
@@ -36,6 +37,7 @@ const HELP = `pi-bridge ${pkg.version}
   pi-bridge login <服务地址> <密钥>   登录 pi-bridge 服务
   pi-bridge start                     在前台运行
   pi-bridge service install           开机后自动在后台运行
+  pi-bridge service restart           重启后台服务（如升级 Pi 后）
   pi-bridge service uninstall         取消开机自动运行
   pi-bridge status                    查看连接状态
   pi-bridge rename <电脑名称>         修改电脑名称
@@ -291,11 +293,23 @@ function service(action: string | undefined): void {
 		if (hint) {
 			console.log(hint);
 		}
+	} else if (action === "restart") {
+		requireConfig();
+		const problem = piProblem(findPi());
+		if (problem) {
+			throw new Error(problem);
+		}
+		restartService();
+		const logs = serviceLogHint();
+		console.log("后台服务已重启");
+		if (logs) {
+			console.log(`查看运行日志：${logs}`);
+		}
 	} else if (action === "uninstall") {
 		uninstallService();
 		console.log("已取消开机自动运行，后台进程已停止");
 	} else {
-		throw new Error("用法：pi-bridge service install | uninstall");
+		throw new Error("用法：pi-bridge service install | restart | uninstall");
 	}
 }
 
