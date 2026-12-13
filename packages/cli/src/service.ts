@@ -89,10 +89,25 @@ export interface RestartServiceOptions {
 	exec?: (
 		file: string,
 		args: readonly string[],
-		options?: { stdio?: "ignore" },
+		options?: { stdio?: "ignore"; encoding?: "utf8" },
 	) => unknown;
 	domain?: string;
 	plistPath?: string;
+	waitPollMs?: number;
+	waitMaxAttempts?: number;
+	sleep?: (ms: number) => void;
+}
+
+const WIN_STOP_POLL_MS = 150;
+const WIN_STOP_MAX_ATTEMPTS = 20;
+
+function sleepSync(ms: number): void {
+	Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/** 判断 schtasks CSV 输出中任务是否仍处于运行状态（兼容中英文 Windows）。 */
+export function isWindowsTaskRunningOutput(output: string): boolean {
+	return /"(?:Running|正在运行)"/i.test(output);
 }
 
 /** 重启已安装的后台服务，不改写已保存的启动配置与环境变量。 */
@@ -122,14 +137,36 @@ export function restartService(options: RestartServiceOptions = {}): void {
 		case "linux":
 			run("systemctl", ["--user", "restart", `${NAME}.service`]);
 			return;
-		case "win32":
+		case "win32": {
 			try {
 				run("schtasks", ["/End", "/TN", NAME], { stdio: "ignore" });
 			} catch {
 				// 任务当前未在运行
 			}
+			// 计划任务配置了 IgnoreNew，需等旧实例退出后再 /Run，避免被静默忽略
+			const pollMs = options.waitPollMs ?? WIN_STOP_POLL_MS;
+			const maxAttempts = options.waitMaxAttempts ?? WIN_STOP_MAX_ATTEMPTS;
+			const wait = options.sleep ?? sleepSync;
+			for (let i = 0; i < maxAttempts; i++) {
+				let status = "";
+				try {
+					const raw = run(
+						"schtasks",
+						["/Query", "/TN", NAME, "/FO", "CSV", "/NH"],
+						{ encoding: "utf8" },
+					);
+					status = typeof raw === "string" ? raw : "";
+				} catch {
+					break;
+				}
+				if (!isWindowsTaskRunningOutput(status)) {
+					break;
+				}
+				wait(pollMs);
+			}
 			run("schtasks", ["/Run", "/TN", NAME]);
 			return;
+		}
 		default:
 			throw new Error(`暂不支持在 ${platform} 上重启后台服务`);
 	}

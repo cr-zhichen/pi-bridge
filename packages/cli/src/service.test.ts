@@ -5,6 +5,7 @@ import {
 	escapeSystemdArg,
 	escapeSystemdPath,
 	formatSystemdEnv,
+	isWindowsTaskRunningOutput,
 	launchdPlist,
 	restartService,
 	serviceEnvironment,
@@ -165,18 +166,40 @@ test("restartService 按平台执行重启命令并忽略停止时的未运行�
 	]);
 
 	const winCalls: [string, readonly string[]][] = [];
+	let queryCount = 0;
+	let sleeps = 0;
 	restartService({
 		platform: "win32",
 		installed: true,
+		waitPollMs: 1,
+		waitMaxAttempts: 5,
+		sleep: () => {
+			sleeps++;
+		},
 		exec: (file, args) => {
 			winCalls.push([file, args]);
 			if (args[0] === "/End") {
 				throw new Error("not running");
 			}
+			if (args[0] === "/Query") {
+				queryCount++;
+				return queryCount === 1
+					? '"\\pi-bridge","N/A","Running"'
+					: '"\\pi-bridge","N/A","Ready"';
+			}
+			return "";
 		},
 	});
+	assert.equal(sleeps, 1);
 	assert.deepEqual(winCalls, [
 		["schtasks", ["/End", "/TN", "pi-bridge"]],
+		["schtasks", ["/Query", "/TN", "pi-bridge", "/FO", "CSV", "/NH"]],
+		["schtasks", ["/Query", "/TN", "pi-bridge", "/FO", "CSV", "/NH"]],
 		["schtasks", ["/Run", "/TN", "pi-bridge"]],
 	]);
+	assert.equal(
+		isWindowsTaskRunningOutput('"\\pi-bridge","N/A","正在运行"'),
+		true,
+	);
+	assert.equal(isWindowsTaskRunningOutput('"\\pi-bridge","N/A","就绪"'), false);
 });
