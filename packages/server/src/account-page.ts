@@ -92,6 +92,8 @@ ${PAGE_HEAD}
 	.url-key-form { display: grid; gap: 16px; }
 	.url-key-foot { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
 		padding-top: 14px; border-top: 1px solid var(--border); }
+	.add-tabs { margin-top: 0; }
+	.add-options { margin-top: 14px; }
 	@media (max-width: 640px) {
 		.top .user { gap: 12px; }
 		.modal-foot:has(.modal-links) { flex-wrap: wrap; }
@@ -271,7 +273,7 @@ ${EMAIL_AUTH_VIEWS}
 <dialog class="modal" id="modal-add" aria-labelledby="add-title">
 	<div class="modal-body">
 		<div class="modal-head">
-			<div><h3 id="add-title">添加电脑</h3><p class="sub">需先安装 Node.js 22.19+ 和 Pi。</p></div>
+			<div><h3 id="add-title">添加电脑</h3><p class="sub">在要连接的电脑终端运行生成的命令。</p></div>
 			<button type="button" class="link" data-close>关闭</button>
 		</div>
 		<form id="add-form">
@@ -280,7 +282,25 @@ ${EMAIL_AUTH_VIEWS}
 			<div class="modal-foot"><span></span><button class="btn primary">生成命令</button></div>
 		</form>
 		<div id="add-commands" hidden>
-			<ol class="steps" id="add-steps"></ol>
+			<div class="tabs add-tabs" role="tablist">
+				<button type="button" class="tab on" data-add-tab="unix" role="tab" aria-selected="true">macOS / Linux</button>
+				<button type="button" class="tab" data-add-tab="windows" role="tab" aria-selected="false">Windows</button>
+				<button type="button" class="tab" data-add-tab="npm" role="tab" aria-selected="false">npm</button>
+			</div>
+			<div data-add-panel="unix">
+				<div id="add-unix-cmd"></div>
+				<p class="note">自动按需安装 Node.js、Pi 和 pi-bridge，完成后立即连接。</p>
+			</div>
+			<div data-add-panel="windows" hidden>
+				<div id="add-win-cmd"></div>
+				<p class="note">在 PowerShell 或命令提示符中运行，自动按需安装 Node.js、Pi 和 pi-bridge 并连接。</p>
+			</div>
+			<div data-add-panel="npm" hidden>
+				<ol class="steps" id="add-npm-steps"></ol>
+			</div>
+			<div class="add-options">
+				<label class="check"><input type="checkbox" id="add-autostart" checked><span>开机后自动在后台运行</span></label>
+			</div>
 			<p class="note">登录命令只显示一次；关闭后若未完成连接，可取消后重新添加。</p>
 			<div class="modal-foot">
 				<span class="waiting" id="add-waiting"><span class="dot wait"></span><span>等待电脑连接…</span></span>
@@ -792,16 +812,74 @@ $("url-key-form").onsubmit = (event) => {
 };
 
 // 添加电脑：生成命令后每 3 秒检查一次这台电脑是否已连接
+let addSession = null;
+
+function selectAddTab(name) {
+	for (const tab of document.querySelectorAll("[data-add-tab]")) {
+		const active = tab.dataset.addTab === name;
+		tab.classList.toggle("on", active);
+		tab.setAttribute("aria-selected", String(active));
+	}
+	for (const panel of document.querySelectorAll("[data-add-panel]")) {
+		panel.hidden = panel.dataset.addPanel !== name;
+	}
+}
+
+for (const tab of document.querySelectorAll("[data-add-tab]")) {
+	tab.onclick = () => selectAddTab(tab.dataset.addTab);
+}
+
+function defaultAddTab() {
+	const platform = navigator.userAgentData?.platform || navigator.platform || navigator.userAgent || "";
+	return /win/i.test(platform) ? "windows" : "unix";
+}
+
 $("open-add").onclick = () => {
+	addSession = null;
 	$("add-form").hidden = false;
 	$("add-form").reset();
+	$("add-autostart").checked = true;
+	selectAddTab(defaultAddTab());
 	$("add-commands").hidden = true;
 	openModal("modal-add");
 };
 
 function shellQuote(text) {
-	return /^[A-Za-z0-9._-]+$/.test(text) ? text : '"' + text.replace(/["\\\\$\`]/g, "") + '"';
+	return /^[A-Za-z0-9._-]+$/.test(text) ? text : '"' + text.replace(/["\\\\$\`%]/g, "") + '"';
 }
+
+function posixQuote(text) {
+	return /^[A-Za-z0-9._-]+$/.test(text) ? text : "'" + text.replace(/'/g, "'\\\\''") + "'";
+}
+
+function psInlineQuote(text) {
+	return /^[A-Za-z0-9._-]+$/.test(text) ? text : "'" + text.replace(/["$\`%]/g, "").replace(/'/g, "''") + "'";
+}
+
+function renderAddCommands() {
+	if (!addSession) return;
+	const { token, name } = addSession;
+	const autostart = $("add-autostart").checked;
+	const modeFlag = autostart ? "--service" : "--start";
+
+	const unixCmd = "curl -fsSL " + location.origin + "/install.sh | sh -s -- --server " + location.origin + " --token " + token
+		+ (name ? " --name " + posixQuote(name) : "") + " " + modeFlag;
+	$("add-unix-cmd").replaceChildren(copyRow(unixCmd, true));
+
+	const winCmd = 'powershell -ExecutionPolicy Bypass -c "& ([scriptblock]::Create((irm ' + "'" + location.origin + "/install.ps1'))) --server "
+		+ location.origin + " --token " + token + (name ? " --name " + psInlineQuote(name) : "") + " " + modeFlag + '"';
+	$("add-win-cmd").replaceChildren(copyRow(winCmd, true));
+
+	const npmSteps = [
+		["安装 Pi 和 pi-bridge（需 Node.js 22.19+，已安装可跳过）", "npm install -g --ignore-scripts @earendil-works/pi-coding-agent @zgccrui/pi-bridge"],
+		["登录", "pi-bridge login " + location.origin + " " + token + (name ? " --name " + shellQuote(name) : "")],
+		["启动", autostart ? "pi-bridge service install" : "pi-bridge start"],
+	];
+	$("add-npm-steps").replaceChildren(...npmSteps.map(([label, command]) =>
+		el("li", {}, el("div", {}, el("span", { className: "label", textContent: label }), copyRow(command, true)))));
+}
+
+$("add-autostart").onchange = renderAddCommands;
 
 function setWaiting(device) {
 	$("add-waiting").className = "waiting" + (device ? " done" : "");
@@ -819,14 +897,8 @@ $("add-form").onsubmit = async (event) => {
 	try {
 		const name = $("add-name").value.trim();
 		const { key, token } = await api("me/keys", { name, type: "device" });
-		const commands = [
-			["安装（已安装可跳过）", "npm install -g @zgccrui/pi-bridge"],
-			["登录", "pi-bridge login " + location.origin + " " + token + (name ? " --name " + shellQuote(name) : "")],
-			["启动", "pi-bridge start",
-				el("p", { className: "note" }, "如需开机自启，改用 ", el("code", { textContent: "pi-bridge service install" }))],
-		];
-		$("add-steps").replaceChildren(...commands.map(([label, command, note]) =>
-			el("li", {}, el("div", {}, el("span", { className: "label", textContent: label }), copyRow(command, true), note))));
+		addSession = { token, name };
+		renderAddCommands();
 		setWaiting(null);
 		$("add-form").hidden = true;
 		$("add-commands").hidden = false;
@@ -847,6 +919,7 @@ $("add-form").onsubmit = async (event) => {
 };
 
 $("modal-add").addEventListener("close", () => {
+	addSession = null;
 	clearInterval(pollTimer);
 	load().catch((error) => toast(error.message, true));
 });

@@ -58,17 +58,29 @@ pi-bridge 让 Claude、ChatGPT 和 Gemini 网页版直接操作你的电脑：�
 
 ## 电脑连接
 
-支持 macOS、Windows 和 Linux。电脑需要先安装 [Pi](https://pi.dev) 0.99 或更高版本，以及 [Node.js](https://nodejs.org) 22.19 或更高版本。pi-bridge 使用电脑上安装的 Pi，网页版能用的扩展、Skills 和 MCP 与终端里的 `pi` 相同。
+支持 macOS、Windows 和 Linux。pi-bridge 使用电脑上的 [Pi](https://pi.dev)，网页版能用的扩展、Skills 和 MCP 与终端里的 `pi` 相同。
 
-登录账号页 `https://<服务地址>`，在「我的电脑」点「添加电脑」（电脑名称可留空），按页面生成的命令依次安装、登录并启动：
+登录账号页 `https://<服务地址>`，在「我的电脑」点击「添加电脑」（电脑名称可留空），复制页面生成的命令到终端运行。一键命令会自动按需安装 Node.js 22.19+、Pi 0.99+ 和 `pi-bridge`，完成登录并设为开机后自动在后台运行：
 
 ```bash
-npm install -g @zgccrui/pi-bridge
-pi-bridge login https://<服务地址> <密钥>
-pi-bridge start
+# macOS / Linux
+curl -fsSL https://<服务地址>/install.sh | sh -s -- --server https://<服务地址> --token <密钥> --service
 ```
 
-`pi-bridge start` 在终端前台运行，关闭终端即断开。需要开机后自动在后台运行时，改用 `pi-bridge service install`（设置后会立即启动），取消用 `pi-bridge service uninstall`。
+```powershell
+# Windows（PowerShell 或命令提示符）
+powershell -ExecutionPolicy Bypass -c "& ([scriptblock]::Create((irm 'https://<服务地址>/install.ps1'))) --server https://<服务地址> --token <密钥> --service"
+```
+
+如果电脑已安装 [Node.js](https://nodejs.org) 22.19 或更高版本，也可以在弹窗切换到 `npm` 标签页手动安装并启动：
+
+```bash
+npm install -g --ignore-scripts @earendil-works/pi-coding-agent @zgccrui/pi-bridge
+pi-bridge login https://<服务地址> <密钥>
+pi-bridge service install
+```
+
+不需要开机自动运行时，改用 `pi-bridge start` 在前台运行（关闭终端即断开）；取消开机自动运行使用 `pi-bridge service uninstall`。
 
 连接成功后，账号页会显示这台电脑在线。每台电脑使用独立密钥，电脑丢失或不再使用时，在账号页移除那一台即可。
 

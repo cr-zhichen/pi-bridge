@@ -9,7 +9,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
-import { findPi, parseWrapperPackageDirs } from "./pi.ts";
+import { findPi, parseWrapperPackageDirs, piProblem } from "./pi.ts";
 
 test("parseWrapperPackageDirs 解析 pnpm POSIX shell wrapper 中的 $basedir 与 NODE_PATH", () => {
 	const scriptDir = resolve("/opt/pnpm-home");
@@ -116,4 +116,77 @@ exec node "$basedir/../store/node_modules/@earendil-works/pi-coding-agent/dist/c
 		}
 		rmSync(root, { recursive: true, force: true });
 	}
+});
+
+test("findPi 在 PATH 未包含 Pi 时回退检查 PI_CODING_AGENT_DIR 托管目录", () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-bridge-managed-pi-"));
+	const agentDir = join(root, "agent");
+	const binDir = join(agentDir, "bin");
+	const installDir = join(agentDir, "install");
+	const pkgDir = join(
+		installDir,
+		"releases",
+		"1.5.2",
+		"node_modules",
+		"@earendil-works",
+		"pi-coding-agent",
+	);
+	mkdirSync(binDir, { recursive: true });
+	mkdirSync(pkgDir, { recursive: true });
+	writeFileSync(join(installDir, "current-version"), "1.5.2\n");
+	writeFileSync(
+		join(pkgDir, "package.json"),
+		JSON.stringify({
+			name: "@earendil-works/pi-coding-agent",
+			version: "1.5.2",
+			bin: { pi: "dist/cli.js" },
+		}),
+	);
+	const binName = process.platform === "win32" ? "pi.cmd" : "pi";
+	writeFileSync(join(binDir, binName), "#!/bin/sh\n");
+
+	const prevPath = process.env.PATH;
+	const prevPiPath = process.env.PI_BRIDGE_PI_PATH;
+	const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+	try {
+		process.env.PATH = "";
+		delete process.env.PI_BRIDGE_PI_PATH;
+		process.env.PI_CODING_AGENT_DIR = agentDir;
+		assert.deepEqual(findPi(), {
+			dir: realpathSync(pkgDir),
+			version: "1.5.2",
+		});
+	} finally {
+		if (prevPath === undefined) {
+			delete process.env.PATH;
+		} else {
+			process.env.PATH = prevPath;
+		}
+		if (prevPiPath === undefined) {
+			delete process.env.PI_BRIDGE_PI_PATH;
+		} else {
+			process.env.PI_BRIDGE_PI_PATH = prevPiPath;
+		}
+		if (prevAgentDir === undefined) {
+			delete process.env.PI_CODING_AGENT_DIR;
+		} else {
+			process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+		}
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("piProblem 未找到 Pi 时按平台给出对应官方安装命令", () => {
+	assert.equal(
+		piProblem(undefined, "darwin"),
+		"这台电脑上没有找到 Pi。请先运行 curl -fsSL https://pi.dev/install.sh | sh 安装 Pi",
+	);
+	assert.equal(
+		piProblem(undefined, "linux"),
+		"这台电脑上没有找到 Pi。请先运行 curl -fsSL https://pi.dev/install.sh | sh 安装 Pi",
+	);
+	assert.equal(
+		piProblem(undefined, "win32"),
+		'这台电脑上没有找到 Pi。请先运行 powershell -c "irm https://pi.dev/install.ps1 | iex" 安装 Pi',
+	);
 });
