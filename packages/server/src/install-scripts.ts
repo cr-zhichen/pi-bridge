@@ -37,6 +37,7 @@ SERVER=""
 TOKEN=""
 DEVICE_NAME=""
 RUN_MODE=""
+AUTO_UPDATE=0
 
 cleanup() {
 	if [ -n "\${TMP_DIR}" ]; then
@@ -49,13 +50,14 @@ usage() {
 	cat <<'EOF'
 用法：
   curl -fsSL https://<服务地址>/install.sh | sh
-  curl -fsSL https://<服务地址>/install.sh | sh -s -- --server <服务地址> --token <密钥> [--name <电脑名称>] [--service | --start]
+  curl -fsSL https://<服务地址>/install.sh | sh -s -- --server <服务地址> --token <密钥> [--name <电脑名称>] [--service [--auto-update] | --start]
 
 选项：
   --server <服务地址>   安装后登录到指定 pi-bridge 服务
   --token <密钥>        添加电脑时生成的设备密钥
   --name <电脑名称>     登录时指定的电脑名称
   --service             登录完成后设为开机后自动在后台运行
+  --auto-update         开启自动更新（需配合 --service）
   --start               登录完成后在前台运行
   -h, --help            显示帮助
 EOF
@@ -99,6 +101,10 @@ parse_args() {
 				RUN_MODE="service"
 				shift
 				;;
+			--auto-update)
+				AUTO_UPDATE=1
+				shift
+				;;
 			--start)
 				[ "\${RUN_MODE}" != "service" ] || fail "--service 与 --start 不能同时使用"
 				RUN_MODE="start"
@@ -122,6 +128,9 @@ parse_args() {
 	fi
 	if [ -n "\${RUN_MODE}" ] && [ -z "\${SERVER}" ]; then
 		fail "--\${RUN_MODE} 需要同时指定 --server 和 --token"
+	fi
+	if [ "\${AUTO_UPDATE}" -eq 1 ] && [ "\${RUN_MODE}" != "service" ]; then
+		fail "--auto-update 需要配合 --service 使用"
 	fi
 }
 
@@ -514,6 +523,10 @@ main() {
 		else
 			"\${BRIDGE_LAUNCHER}" login "\${SERVER}" "\${TOKEN}" </dev/null
 		fi
+		if [ "\${AUTO_UPDATE}" -eq 1 ]; then
+			info "正在开启自动更新"
+			"\${BRIDGE_LAUNCHER}" auto-update on
+		fi
 		if [ "\${RUN_MODE}" = "service" ]; then
 			info "正在设置开机后自动在后台运行"
 			"\${BRIDGE_LAUNCHER}" service install
@@ -561,6 +574,7 @@ $Server = ""
 $Token = ""
 $DeviceName = ""
 $RunMode = ""
+$AutoUpdate = $false
 
 function Write-Info {
 	param([string]$Message)
@@ -618,6 +632,10 @@ function Parse-InstallArgs {
 				$script:RunMode = "service"
 				$i += 1
 			}
+			"--auto-update" {
+				$script:AutoUpdate = $true
+				$i += 1
+			}
 			"--start" {
 				if ($script:RunMode -eq "service") { Fail-Install "--service 与 --start 不能同时使用" }
 				$script:RunMode = "start"
@@ -640,6 +658,7 @@ function Parse-InstallArgs {
 	if ($script:Server -and (-not $script:Token)) { Fail-Install "指定 --server 时必须同时指定 --token" }
 	if ($script:Token -and (-not $script:Server)) { Fail-Install "指定 --token 时必须同时指定 --server" }
 	if ($script:RunMode -and (-not $script:Server)) { Fail-Install "--$($script:RunMode) 需要同时指定 --server 和 --token" }
+	if ($script:AutoUpdate -and ($script:RunMode -ne "service")) { Fail-Install "--auto-update 需要配合 --service 使用" }
 }
 
 function Get-UserEnvValue {
@@ -1118,6 +1137,12 @@ try {
 				$null | & $BridgeLauncherCmd login $script:Server $script:Token
 			}
 			if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+			if ($script:AutoUpdate) {
+				Write-Info "正在开启自动更新"
+				& $BridgeLauncherCmd auto-update on
+				if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+			}
 
 			if ($script:RunMode -eq "service") {
 				Write-Info "正在设置开机后自动在后台运行"

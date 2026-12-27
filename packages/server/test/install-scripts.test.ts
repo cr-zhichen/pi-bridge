@@ -235,7 +235,7 @@ chmod 755 "$agent_dir/bin/pi"
 					PI_BRIDGE_PI_INSTALL_URL: `${baseUrl}/pi/install.sh`,
 				};
 
-				// 用例 A：首次裸机安装 + 登录 + 后台服务
+				// 用例 A：首次裸机安装 + 登录 + 自动更新 + 后台服务
 				const firstRun = await runShell(
 					[
 						"-s",
@@ -247,6 +247,7 @@ chmod 755 "$agent_dir/bin/pi"
 						"--name",
 						"Office Mac",
 						"--service",
+						"--auto-update",
 					],
 					{
 						input: INSTALL_SH,
@@ -287,6 +288,7 @@ chmod 755 "$agent_dir/bin/pi"
 					.map((line) => JSON.parse(line) as string[]);
 				assert.deepEqual(recordedCalls, [
 					["login", "https://bridge.test", "tok_abc", "--name", "Office Mac"],
+					["auto-update", "on"],
 					["service", "install"],
 				]);
 
@@ -324,7 +326,27 @@ chmod 755 "$agent_dir/bin/pi"
 				);
 				assert.equal(readFileSync(zshrcPath, "utf8"), zshrcFirst);
 
-				// 用例 C：SHA-256 不匹配时拒绝安装并保持未激活状态
+				// 用例 C：--auto-update 未配合 --service 时参数校验失败
+				const badFlagRun = await runShell(
+					[
+						"-s",
+						"--",
+						"--server",
+						"https://bridge.test",
+						"--token",
+						"tok_abc",
+						"--start",
+						"--auto-update",
+					],
+					{
+						input: INSTALL_SH,
+						env: baseEnv,
+					},
+				);
+				assert.notEqual(badFlagRun.code, 0);
+				assert.match(badFlagRun.stderr, /--auto-update 需要配合 --service/);
+
+				// 用例 D：SHA-256 不匹配时拒绝安装并保持未激活状态
 				const corruptHome = join(work, "corrupt-home");
 				mkdirSync(corruptHome, { recursive: true });
 				corruptArchive = true;

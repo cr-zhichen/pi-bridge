@@ -1,10 +1,12 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { realpathSync } from "node:fs";
 import { posix, win32 } from "node:path";
 import pkg from "../package.json" with { type: "json" };
 import { DATA_DIR } from "./config.ts";
 
 const LATEST_URL = `https://registry.npmjs.org/${pkg.name.replace("/", "%2f")}/latest`;
+const DEFAULT_INSTALL_TIMEOUT_MS = 300_000;
+const MAX_INSTALL_ERROR_CHARS = 2_000;
 
 export interface NpmUpdatePlan {
 	command: string;
@@ -128,6 +130,13 @@ export function buildNpmUpdatePlan(
 	};
 }
 
+/** 从打包后的 JS 运行时才允许自动原地更新；源码直跑（.ts）时跳过。 */
+export function canSelfUpdate(
+	mainPath = safeRealpath(process.argv[1] ?? ""),
+): boolean {
+	return Boolean(mainPath) && !/\.[cm]?ts$/i.test(mainPath);
+}
+
 /** 用 npm 全局或托管前缀安装指定版本，npm 的输出直接显示在终端。 */
 export function installVersion(version: string): void {
 	const plan = buildNpmUpdatePlan(version);
@@ -140,4 +149,211 @@ export function installVersion(version: string): void {
 	} catch {
 		throw new Error("安装失败，请根据上面 npm 的输出处理后重试");
 	}
+}
+
+/** 异步安装指定版本，供后台自动更新使用，避免阻塞事件循环和 WebSocket 心跳。 */
+export function installVersionAsync(
+	version: string,
+	options: NpmUpdatePlanOptions & { timeoutMs?: number } = {},
+): Promise<void> {
+	const plan = buildNpmUpdatePlan(version, options);
+	const timeoutMs = options.timeoutMs ?? DEFAULT_INSTALL_TIMEOUT_MS;
+	return new Promise((resolve, reject) => {
+		const child = spawn(plan.command, plan.args, {
+			shell: plan.shell,
+			stdio: ["ignore", "pipe", "pipe"],
+			env: { ...process.env, PATH: plan.envPath },
+			windowsHide: true,
+		});
+		let tail = "";
+		let timedOut = false;
+		let settled = false;
+		const appendOutput = (chunk: Buffer | string) => {
+			tail += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+			if (tail.length > MAX_INSTALL_ERROR_CHARS) {
+				tail = tail.slice(-MAX_INSTALL_ERROR_CHARS);
+			}
+		};
+		child.stdout?.on("data", appendOutput);
+		child.stderr?.on("data", appendOutput);
+
+		const timer = setTimeout(() => {
+			timedOut = true;
+			child.kill();
+		}, timeoutMs);
+		timer.unref();
+
+		const done = (error?: Error) => {
+			if (settled) {
+				return;
+			}
+			settled = true;
+			clearTimeout(timer);
+			if (error) {
+				reject(error);
+			} else {
+				resolve();
+			}
+		};
+
+		child.on("error", (error) => done(error));
+		child.on("close", (code, signal) => {
+			if (code === 0) {
+				done();
+				return;
+			}
+			if (timedOut) {
+				done(new Error(`安装超时（超过 ${Math.round(timeoutMs / 1000)} 秒）`));
+				return;
+			}
+			const detail = tail.trim();
+			const status =
+				code !== null ? `退出码 ${code}` : `信号 ${signal ?? "未知"}`;
+			done(new Error(detail ? `${status}：${detail}` : status));
+		});
+	});
+}
+
+export interface AutoUpdaterDeps {
+	currentVersion: string;
+	canAutoUpdate: boolean;
+	getLatestVersion: () => Promise<string | undefined>;
+	isAutoUpdateEnabled: () => Promise<boolean | undefined>;
+	install: (version: string) => Promise<void>;
+	isBusy: () => boolean;
+	restart: () => Promise<void> | void;
+	log: (message: string) => void;
+}
+
+export interface AutoUpdater {
+	check: () => Promise<void>;
+	onRemoteToggle: (enabled: boolean) => Promise<void>;
+	onIdle: () => void;
+	stop: () => void;
+}
+
+/** 协调后台自动检查、异步安装与空闲重启的状态机。 */
+export function createAutoUpdater(deps: AutoUpdaterDeps): AutoUpdater {
+	let stopped = false;
+	let checking = false;
+	let restarting = false;
+	let queuedCheck = false;
+	let toggleSeq = 0;
+	let knownEnabled: boolean | undefined;
+	let pendingRestartVersion: string | undefined;
+	let failedVersion: string | undefined;
+
+	const tryRestart = () => {
+		if (stopped || restarting || !pendingRestartVersion || deps.isBusy()) {
+			return;
+		}
+		restarting = true;
+		void Promise.resolve(deps.restart());
+	};
+
+	const runOnce = async (useKnownEnabled: boolean) => {
+		const seqBefore = toggleSeq;
+		const latest = await deps.getLatestVersion();
+		if (stopped || !latest || !isNewer(latest, deps.currentVersion)) {
+			return;
+		}
+		if (!deps.canAutoUpdate) {
+			deps.log(`发现新版本 ${latest}，运行 pi-bridge update 更新`);
+			return;
+		}
+
+		let effectiveEnabled: boolean | undefined;
+		if (useKnownEnabled || toggleSeq !== seqBefore) {
+			effectiveEnabled = knownEnabled;
+		} else {
+			const fetched = await deps.isAutoUpdateEnabled();
+			if (stopped) {
+				return;
+			}
+			if (toggleSeq !== seqBefore) {
+				effectiveEnabled = knownEnabled;
+			} else {
+				if (typeof fetched === "boolean") {
+					knownEnabled = fetched;
+				}
+				effectiveEnabled = fetched ?? knownEnabled;
+			}
+		}
+
+		if (!effectiveEnabled) {
+			if (effectiveEnabled === false) {
+				deps.log(`发现新版本 ${latest}，运行 pi-bridge update 更新`);
+			}
+			return;
+		}
+		if (failedVersion === latest) {
+			return;
+		}
+		deps.log(`发现新版本 ${latest}，正在自动更新`);
+		try {
+			await deps.install(latest);
+			if (stopped) {
+				return;
+			}
+			pendingRestartVersion = latest;
+			deps.log(
+				deps.isBusy()
+					? `已更新到 ${latest}，等待当前任务完成后重启后台服务`
+					: `已更新到 ${latest}，正在重启后台服务`,
+			);
+		} catch (error) {
+			failedVersion = latest;
+			deps.log(
+				`自动更新到 ${latest} 失败：${error instanceof Error ? error.message : String(error)}`,
+			);
+		}
+	};
+
+	const runLoop = async (initialUseKnownEnabled: boolean) => {
+		if (stopped || checking || pendingRestartVersion || restarting) {
+			return;
+		}
+		checking = true;
+		let useKnown = initialUseKnownEnabled;
+		try {
+			do {
+				queuedCheck = false;
+				await runOnce(useKnown);
+				useKnown = true;
+			} while (
+				queuedCheck &&
+				!stopped &&
+				!pendingRestartVersion &&
+				!restarting
+			);
+		} finally {
+			checking = false;
+		}
+		tryRestart();
+	};
+
+	return {
+		check: () => runLoop(false),
+		onRemoteToggle: async (enabled: boolean) => {
+			toggleSeq++;
+			knownEnabled = enabled;
+			if (!enabled) {
+				queuedCheck = false;
+				return;
+			}
+			failedVersion = undefined;
+			if (checking) {
+				queuedCheck = true;
+				return;
+			}
+			await runLoop(true);
+		},
+		onIdle: () => {
+			tryRestart();
+		},
+		stop: () => {
+			stopped = true;
+			queuedCheck = false;
+		},
+	};
 }

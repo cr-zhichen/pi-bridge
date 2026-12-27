@@ -7,6 +7,7 @@ import {
 	FEATURES,
 	PROTOCOL_VERSION,
 	type ServerMessage,
+	type Request as ServerRequest,
 } from "../../server/src/protocol.ts";
 import pkg from "../package.json" with { type: "json" };
 import { type Bridge, log } from "./bridge.ts";
@@ -38,6 +39,7 @@ export interface ConnectOptions {
 	connectTimeoutMs?: number;
 	responseCacheTtlMs?: number;
 	retryDelaysMs?: number[];
+	onAutoUpdate?: (enabled: boolean) => void;
 }
 
 interface RequestRecord {
@@ -84,7 +86,7 @@ export function connect(
 		}
 	};
 
-	const handleRequest = async (request: ServerMessage) => {
+	const handleRequest = async (request: ServerRequest) => {
 		const existing = records.get(request.id);
 		if (existing) {
 			if (existing.response !== undefined) {
@@ -215,8 +217,12 @@ export function connect(
 			if (event.data === "pong") {
 				return;
 			}
-			const request = JSON.parse(String(event.data)) as ServerMessage;
-			void handleRequest(request);
+			const message = JSON.parse(String(event.data)) as ServerMessage;
+			if (message.type === "auto_update") {
+				options.onAutoUpdate?.(message.enabled);
+				return;
+			}
+			void handleRequest(message);
 		};
 		ws.onclose = (event) => onClosed(event.code, event.reason);
 		connectTimer = setTimeout(() => {
@@ -264,6 +270,33 @@ export async function fetchDevices(
 			return response.status;
 		}
 		return (await response.json()) as DeviceInfo[];
+	} catch {
+		return undefined;
+	}
+}
+
+/** 设置本机在服务端的自动更新开关；请求失败返回 HTTP 状态码，网络不通返回 undefined。 */
+export async function setAutoUpdate(
+	config: Config,
+	enabled: boolean,
+): Promise<true | number | undefined> {
+	try {
+		const response = await fetch(
+			`${config.server}/${config.token}/auto-update`,
+			{
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({
+					deviceId: config.deviceId,
+					name: config.deviceName,
+					platform: process.platform,
+					version: pkg.version,
+					enabled,
+				}),
+			},
+		);
+		await response.body?.cancel();
+		return response.status === 200 ? true : response.status;
 	} catch {
 		return undefined;
 	}

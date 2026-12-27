@@ -49,8 +49,9 @@ export const ACCOUNT_ROUTES = new Set([
  * - POST /api/me/keys                 创建设备密钥或带密钥的连接器地址
  * - POST /api/me/keys/<id>/revoke
  * - POST /api/me/connectors/<id>/devices  { accessMode, deviceIds }，修改允许访问的电脑
- * - POST /api/me/devices/<id>/remove  移除电脑并吊销它使用的密钥
- * - POST /api/me/devices/<id>/delegation  { enabled }，设置是否允许委派任务给 Pi
+ * - POST /api/me/devices/<id>/remove       移除电脑并吊销它使用的密钥
+ * - POST /api/me/devices/<id>/delegation   { enabled }，设置是否允许委派任务给 Pi
+ * - POST /api/me/devices/<id>/auto-update  { enabled }，设置是否自动更新 pi-bridge
  * - POST /api/me/apps/<id>/revoke     撤销 OAuth 授权
  *
  * 登录状态保存在 HttpOnly Cookie 中。写操作只接受同源的 JSON 请求，防止跨站请求。
@@ -255,6 +256,14 @@ export async function handleAccount(
 			return jsonError("请指定是否允许委派任务给 Pi");
 		}
 		const found = await hub.setDelegationEnabled(id, enabled);
+		return found ? Response.json({}) : jsonError("电脑不存在", 404);
+	}
+	if (kind === "devices" && action === "auto-update") {
+		const { enabled } = await readJson(request);
+		if (typeof enabled !== "boolean") {
+			return jsonError("请指定是否开启自动更新");
+		}
+		const found = await hub.setAutoUpdateEnabled(id, enabled);
 		return found ? Response.json({}) : jsonError("电脑不存在", 404);
 	}
 	if (kind === "devices" && action === "remove") {

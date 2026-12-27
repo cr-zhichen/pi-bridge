@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import {
 	chmodSync,
 	existsSync,
@@ -222,7 +222,7 @@ export function launchdPlist(
 	execPath = process.execPath,
 	mainPath = MAIN,
 ): string {
-	const args = [execPath, mainPath, "start"]
+	const args = [execPath, mainPath, "start", "--service"]
 		.map((arg) => `\t\t<string>${escapeXml(arg)}</string>`)
 		.join("\n");
 	const envEntries = Object.entries(env)
@@ -303,7 +303,7 @@ Description=pi-bridge
 After=network-online.target
 
 [Service]
-ExecStart="${escapeSystemdArg(execPath)}" "${escapeSystemdArg(mainPath)}" start
+ExecStart="${escapeSystemdArg(execPath)}" "${escapeSystemdArg(mainPath)}" start --service
 EnvironmentFile=${escapeSystemdPath(envFile)}
 Restart=on-failure
 RestartSec=10
@@ -371,4 +371,108 @@ function windowsTask(): string {
   </Actions>
 </Task>
 `;
+}
+
+export type ServiceRestartPlan =
+	| {
+			mode: "signal";
+			command: string;
+			args: string[];
+	  }
+	| {
+			mode: "detached-windows";
+			command: string;
+			args: string[];
+			fallbackCommand: string;
+			fallbackArgs: string[];
+	  };
+
+/** 计算后台服务进程内自重启命令，避免在当前进程内直接卸载或强杀自身导致无法重新拉起。 */
+export function buildServiceRestartPlan(
+	platform: NodeJS.Platform = process.platform,
+	uid?: number,
+): ServiceRestartPlan {
+	switch (platform) {
+		case "darwin":
+			return {
+				mode: "signal",
+				command: "launchctl",
+				args: ["kickstart", "-k", `gui/${uid ?? userInfo().uid}/${LABEL}`],
+			};
+		case "linux":
+			return {
+				mode: "signal",
+				command: "systemctl",
+				args: ["--user", "restart", "--no-block", `${NAME}.service`],
+			};
+		case "win32": {
+			const restartCmd = `ping -n 2 127.0.0.1 >nul & schtasks /Run /TN ${NAME} >nul 2>&1 & ping -n 3 127.0.0.1 >nul & schtasks /Run /TN ${NAME} >nul 2>&1`;
+			const psCommand = `Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = 'cmd.exe /d /c "${restartCmd}"' } | Out-Null`;
+			return {
+				mode: "detached-windows",
+				command: "powershell.exe",
+				args: [
+					"-NoProfile",
+					"-NonInteractive",
+					"-WindowStyle",
+					"Hidden",
+					"-Command",
+					psCommand,
+				],
+				fallbackCommand: "cmd.exe",
+				fallbackArgs: ["/d", "/c", restartCmd],
+			};
+		}
+		default:
+			throw new Error(`暂不支持在 ${platform} 上重启后台服务`);
+	}
+}
+
+function execFileAsync(
+	command: string,
+	args: string[],
+	options: { timeout: number; windowsHide?: boolean },
+): Promise<void> {
+	return new Promise((resolve, reject) => {
+		execFile(command, args, options, (error) => {
+			if (error) {
+				reject(error);
+			} else {
+				resolve();
+			}
+		});
+	});
+}
+
+/**
+ * 供后台服务进程在完成资源释放后自重启。
+ * 调用前应已断开连接、关闭会话，并确保 SIGTERM 可立即退出而不会被同步调用阻塞。
+ */
+export async function restartCurrentService(): Promise<void> {
+	const plan = buildServiceRestartPlan();
+	if (plan.mode === "signal") {
+		try {
+			await execFileAsync(plan.command, plan.args, { timeout: 10_000 });
+		} catch {
+			// 交由 launchd KeepAlive (SuccessfulExit: false) 或 systemd Restart=on-failure 兜底拉起
+			process.exit(1);
+		}
+		// 正常情况下服务管理器已发出 SIGTERM；若极短时间内未收到则主动退出
+		const timer = setTimeout(() => process.exit(0), 5_000);
+		timer.unref();
+		return;
+	}
+	try {
+		await execFileAsync(plan.command, plan.args, {
+			timeout: 5_000,
+			windowsHide: true,
+		});
+	} catch {
+		spawn(plan.fallbackCommand, plan.fallbackArgs, {
+			detached: true,
+			stdio: "ignore",
+			windowsHide: true,
+		}).unref();
+	}
+	process.exit(0);
 }

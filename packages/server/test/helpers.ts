@@ -10,6 +10,8 @@ import {
 import {
 	type DeviceMessage,
 	PROTOCOL_VERSION,
+	type ServerEvent,
+	type ServerMessage,
 	type Request as ServerRequest,
 } from "../src/protocol.ts";
 
@@ -312,8 +314,8 @@ export interface CloseInfo {
 
 export class DeviceClient {
 	readonly ws: MiniflareSocket;
-	private readonly queue: ServerRequest[] = [];
-	private readonly waiters: Array<(req: ServerRequest) => void> = [];
+	private readonly queue: ServerMessage[] = [];
+	private readonly waiters: Array<(msg: ServerMessage) => void> = [];
 	private closedInfo: CloseInfo | null = null;
 	private readonly closeWaiters: Array<(info: CloseInfo) => void> = [];
 
@@ -321,7 +323,7 @@ export class DeviceClient {
 		this.ws = ws;
 		ws.addEventListener("message", (event) => {
 			if (typeof event.data !== "string") return;
-			const parsed = JSON.parse(event.data) as ServerRequest;
+			const parsed = JSON.parse(event.data) as ServerMessage;
 			const waiter = this.waiters.shift();
 			if (waiter) {
 				waiter(parsed);
@@ -339,7 +341,7 @@ export class DeviceClient {
 		ws.accept();
 	}
 
-	nextRequest(timeoutMs = 5_000): Promise<ServerRequest> {
+	nextMessage(timeoutMs = 5_000): Promise<ServerMessage> {
 		const queued = this.queue.shift();
 		if (queued) {
 			return Promise.resolve(queued);
@@ -348,14 +350,34 @@ export class DeviceClient {
 			const timer = setTimeout(() => {
 				const idx = this.waiters.indexOf(onMessage);
 				if (idx >= 0) this.waiters.splice(idx, 1);
-				reject(new Error(`等待设备请求超时（${timeoutMs}ms）`));
+				reject(new Error(`等待设备消息超时（${timeoutMs}ms）`));
 			}, timeoutMs);
-			const onMessage = (req: ServerRequest) => {
+			const onMessage = (msg: ServerMessage) => {
 				clearTimeout(timer);
-				resolve(req);
+				resolve(msg);
 			};
 			this.waiters.push(onMessage);
 		});
+	}
+
+	async nextRequest(timeoutMs = 5_000): Promise<ServerRequest> {
+		const msg = await this.nextMessage(timeoutMs);
+		assert.equal(
+			msg.type,
+			"request",
+			`预期收到 request，实际收到: ${JSON.stringify(msg)}`,
+		);
+		return msg;
+	}
+
+	async nextEvent(timeoutMs = 5_000): Promise<ServerEvent> {
+		const msg = await this.nextMessage(timeoutMs);
+		assert.equal(
+			msg.type,
+			"auto_update",
+			`预期收到服务端事件，实际收到: ${JSON.stringify(msg)}`,
+		);
+		return msg;
 	}
 
 	async expectNoRequest(waitMs = 150): Promise<void> {

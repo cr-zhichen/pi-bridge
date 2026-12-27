@@ -66,6 +66,7 @@ type DeviceRow = {
 	last_seen: number;
 	key_id: string | null;
 	delegation_enabled: number;
+	auto_update_enabled: number;
 };
 
 function keyTag(keyId: string): string {
@@ -107,7 +108,8 @@ export class UserHub extends DurableObject<Env> {
 			platform TEXT NOT NULL,
 			version TEXT NOT NULL,
 			last_seen INTEGER NOT NULL,
-			delegation_enabled INTEGER NOT NULL DEFAULT 0
+			delegation_enabled INTEGER NOT NULL DEFAULT 0,
+			auto_update_enabled INTEGER NOT NULL DEFAULT 0
 		)`);
 		// 设备最近一次连接用的密钥，账号页据此显示每台电脑用的是哪个密钥
 		const columns = this.sql
@@ -119,6 +121,11 @@ export class UserHub extends DurableObject<Env> {
 		if (!columns.some((column) => column.name === "delegation_enabled")) {
 			this.sql.exec(
 				"ALTER TABLE devices ADD COLUMN delegation_enabled INTEGER NOT NULL DEFAULT 0",
+			);
+		}
+		if (!columns.some((column) => column.name === "auto_update_enabled")) {
+			this.sql.exec(
+				"ALTER TABLE devices ADD COLUMN auto_update_enabled INTEGER NOT NULL DEFAULT 0",
 			);
 		}
 		this.sql.exec(`CREATE TABLE IF NOT EXISTS connector_access (
@@ -244,6 +251,7 @@ export class UserHub extends DurableObject<Env> {
 				lastSeen: row.last_seen,
 				keyId: row.key_id ?? undefined,
 				delegationEnabled: row.delegation_enabled === 1,
+				autoUpdateEnabled: row.auto_update_enabled === 1,
 			}));
 	}
 
@@ -365,6 +373,81 @@ export class UserHub extends DurableObject<Env> {
 			deviceId,
 		);
 		return rowsWritten > 0;
+	}
+
+	setAutoUpdateEnabled(deviceId: string, enabled: boolean): boolean {
+		const { rowsWritten } = this.sql.exec(
+			"UPDATE devices SET auto_update_enabled = ? WHERE id = ?",
+			Number(enabled),
+			deviceId,
+		);
+		if (rowsWritten > 0) {
+			this.notifyAutoUpdate(deviceId, enabled);
+			return true;
+		}
+		return false;
+	}
+
+	setDeviceAutoUpdate(params: {
+		deviceId: string;
+		keyId: string;
+		name: string;
+		platform: string;
+		version: string;
+		enabled: boolean;
+	}): void {
+		const previous = this.sql
+			.exec<{ key_id: string | null }>(
+				"SELECT key_id FROM devices WHERE id = ?",
+				params.deviceId,
+			)
+			.toArray()[0];
+		const name = (params.name || params.deviceId).slice(0, 64);
+		const platform = params.platform.slice(0, 32);
+		const version = params.version.slice(0, 32);
+		if (previous) {
+			if (previous.key_id !== params.keyId) {
+				this.removeDeviceAccess(params.deviceId);
+				for (const old of this.ctx.getWebSockets(params.deviceId)) {
+					if (!this.ctx.getTags(old).includes(keyTag(params.keyId))) {
+						old.close(CLOSE_REPLACED, "replaced");
+					}
+				}
+			}
+			this.sql.exec(
+				"UPDATE devices SET name = ?, platform = ?, version = ?, key_id = ?, auto_update_enabled = ? WHERE id = ?",
+				name,
+				platform,
+				version,
+				params.keyId,
+				Number(params.enabled),
+				params.deviceId,
+			);
+		} else {
+			this.sql.exec(
+				"INSERT INTO devices (id, name, platform, version, last_seen, key_id, auto_update_enabled) VALUES (?, ?, ?, ?, ?, ?, ?)",
+				params.deviceId,
+				name,
+				platform,
+				version,
+				Date.now(),
+				params.keyId,
+				Number(params.enabled),
+			);
+		}
+		this.notifyAutoUpdate(params.deviceId, params.enabled);
+	}
+
+	private notifyAutoUpdate(deviceId: string, enabled: boolean): void {
+		const ws = this.socketOf(deviceId);
+		if (!ws || !this.hasFeature(ws, "auto_update")) {
+			return;
+		}
+		try {
+			ws.send(JSON.stringify({ type: "auto_update", enabled }));
+		} catch {
+			this.disconnected(ws);
+		}
 	}
 
 	async openSession(

@@ -1028,4 +1028,200 @@ describe("UserHub 与 MCP 协议集成测试", { concurrency: true }, () => {
 			devAReconnected?.close();
 		}
 	});
+
+	test("自动更新开关：默认关闭，CLI 与 Web 双端同步、实时推送及换密钥权限收敛", async () => {
+		const { cookie } = await createActiveUser(srv.worker, "hub-auto-update");
+		const devKey1 = await createKey(srv.worker, cookie, {
+			type: "device",
+			name: "mac-auto-1",
+		});
+		const devKey2 = await createKey(srv.worker, cookie, {
+			type: "device",
+			name: "mac-auto-2",
+		});
+		const connKey = await createKey(srv.worker, cookie, {
+			type: "connector",
+			name: "conn-auto",
+			accessMode: "all",
+		});
+
+		// 1. 权限与参数校验：连接器密钥被拒（403），非法参数返回 400
+		const connForbidden = await srv.worker.fetch(
+			`${ORIGIN}/${connKey.token}/auto-update`,
+			{
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ deviceId: "devauto001", enabled: true }),
+			},
+		);
+		assert.equal(connForbidden.status, 403);
+
+		const badPayload = await srv.worker.fetch(
+			`${ORIGIN}/${devKey1.token}/auto-update`,
+			{
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ deviceId: "bad!", enabled: true }),
+			},
+		);
+		assert.equal(badPayload.status, 400);
+
+		// 2. CLI 在首次 WebSocket 连接前调用 /auto-update 预先开启，后续连接保持开启状态
+		const preEnableRes = await srv.worker.fetch(
+			`${ORIGIN}/${devKey1.token}/auto-update`,
+			{
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({
+					deviceId: "devauto001",
+					name: "Auto Mac",
+					platform: "darwin",
+					version: "0.16.0",
+					enabled: true,
+				}),
+			},
+		);
+		assert.equal(preEnableRes.status, 200);
+
+		const modernDev = await connectDevice(srv.worker, devKey1.token, {
+			device: "devauto001",
+			name: "Auto Mac",
+			platform: "darwin",
+			version: "0.16.0",
+			features: "dedup,upload_file,auto_update",
+		});
+		const legacyDev = await connectDevice(srv.worker, devKey1.token, {
+			device: "devauto002",
+			name: "Legacy Mac",
+			platform: "darwin",
+			version: "0.15.0",
+			features: "dedup,upload_file",
+		});
+
+		try {
+			const listAfterConnect = (await (
+				await srv.worker.fetch(`${ORIGIN}/${devKey1.token}/devices`)
+			).json()) as DeviceInfo[];
+			assert.equal(
+				listAfterConnect.find((d) => d.id === "devauto001")?.autoUpdateEnabled,
+				true,
+			);
+			assert.equal(
+				listAfterConnect.find((d) => d.id === "devauto002")?.autoUpdateEnabled,
+				false,
+			);
+
+			// 3. Web 端切换开关：支持 auto_update 能力的在线设备实时收到事件，旧 CLI 不收到未知消息
+			const webOffRes = await apiFetch(
+				srv.worker,
+				"/api/me/devices/devauto001/auto-update",
+				{ cookie, body: { enabled: false } },
+			);
+			assert.equal(webOffRes.status, 200);
+			const offEvent = await modernDev.nextEvent();
+			assert.deepEqual(offEvent, { type: "auto_update", enabled: false });
+
+			const webLegacyOnRes = await apiFetch(
+				srv.worker,
+				"/api/me/devices/devauto002/auto-update",
+				{ cookie, body: { enabled: true } },
+			);
+			assert.equal(webLegacyOnRes.status, 200);
+			await legacyDev.expectNoRequest();
+
+			// 4. 在线设备通过 CLI 接口重新开启时也会收到实时推送
+			const cliOnRes = await srv.worker.fetch(
+				`${ORIGIN}/${devKey1.token}/auto-update`,
+				{
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({
+						deviceId: "devauto001",
+						name: "Auto Mac",
+						platform: "darwin",
+						version: "0.16.0",
+						enabled: true,
+					}),
+				},
+			);
+			assert.equal(cliOnRes.status, 200);
+			const onEvent = await modernDev.nextEvent();
+			assert.deepEqual(onEvent, { type: "auto_update", enabled: true });
+
+			// 5. 离线状态下 CLI 修改开关不篡改 lastSeen；换另一把设备密钥修改时清理该设备 selected 授权
+			const selectedConn = await createKey(srv.worker, cookie, {
+				type: "connector",
+				name: "selected-auto",
+				accessMode: "selected",
+				deviceIds: ["devauto001", "devauto002"],
+			});
+
+			modernDev.close();
+			await waitUntil(async () => {
+				const res = await srv.worker.fetch(
+					`${ORIGIN}/${devKey1.token}/devices`,
+				);
+				const list = (await res.json()) as DeviceInfo[];
+				return list.find((d) => d.id === "devauto001")?.online === false;
+			});
+
+			const beforeOfflineToggle = (
+				(await (
+					await srv.worker.fetch(`${ORIGIN}/${devKey1.token}/devices`)
+				).json()) as DeviceInfo[]
+			).find((d) => d.id === "devauto001");
+			assert.ok(beforeOfflineToggle);
+
+			const offlineToggle = await srv.worker.fetch(
+				`${ORIGIN}/${devKey1.token}/auto-update`,
+				{
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({
+						deviceId: "devauto001",
+						name: "Auto Mac",
+						platform: "darwin",
+						version: "0.16.0",
+						enabled: false,
+					}),
+				},
+			);
+			assert.equal(offlineToggle.status, 200);
+
+			const afterOfflineToggle = (
+				(await (
+					await srv.worker.fetch(`${ORIGIN}/${devKey1.token}/devices`)
+				).json()) as DeviceInfo[]
+			).find((d) => d.id === "devauto001");
+			assert.equal(afterOfflineToggle?.autoUpdateEnabled, false);
+			assert.equal(afterOfflineToggle?.lastSeen, beforeOfflineToggle.lastSeen);
+
+			// 换 devKey2 操作 devauto001 -> 移除 selectedConn 对 devauto001 的授权
+			const swappedKeyRes = await srv.worker.fetch(
+				`${ORIGIN}/${devKey2.token}/auto-update`,
+				{
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({
+						deviceId: "devauto001",
+						name: "Auto Mac",
+						platform: "darwin",
+						version: "0.16.0",
+						enabled: true,
+					}),
+				},
+			);
+			assert.equal(swappedKeyRes.status, 200);
+			const allowedList = await callMcpTool(
+				srv.worker,
+				selectedConn.token,
+				"list_devices",
+			);
+			assert.doesNotMatch(mcpText(allowedList), /Auto Mac/);
+			assert.match(mcpText(allowedList), /Legacy Mac/);
+		} finally {
+			modernDev.close();
+			legacyDev.close();
+		}
+	});
 });

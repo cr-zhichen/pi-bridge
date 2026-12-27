@@ -18,7 +18,7 @@
 export const PROTOCOL_VERSION = 1;
 
 /** CLI 可在连接参数 features 中声明的增量能力。 */
-export const FEATURES = ["dedup", "upload_file"] as const;
+export const FEATURES = ["dedup", "upload_file", "auto_update"] as const;
 export type Feature = (typeof FEATURES)[number];
 
 /** run、call、wait 在本机最多等待的时间，需短于网页版 AI 调用工具的超时。 */
@@ -218,11 +218,17 @@ export type Response =
 	| { type: "response"; id: string; ok: true; result: Ops[OpName]["result"] }
 	| { type: "response"; id: string; ok: false; error: string };
 
+/** Worker 主动推送给 CLI 的单向事件。 */
+export type ServerEvent = {
+	type: "auto_update";
+	enabled: boolean;
+};
+
 /** CLI 发给 Worker 的消息。 */
 export type DeviceMessage = Response;
 
 /** Worker 发给 CLI 的消息。 */
-export type ServerMessage = Request;
+export type ServerMessage = Request | ServerEvent;
 
 /** /<密钥>/devices 返回的设备列表。 */
 export interface DeviceInfo {
@@ -233,6 +239,7 @@ export interface DeviceInfo {
 	online: boolean;
 	lastSeen: number;
 	delegationEnabled: boolean;
+	autoUpdateEnabled: boolean;
 	/** 最近一次连接用的密钥 ID。 */
 	keyId?: string;
 }

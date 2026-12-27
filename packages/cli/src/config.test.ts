@@ -10,6 +10,7 @@ const device = (id: string, name: string): DeviceInfo => ({
 	version: "0.2.0",
 	online: false,
 	delegationEnabled: false,
+	autoUpdateEnabled: false,
 	lastSeen: 0,
 });
 

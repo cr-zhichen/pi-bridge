@@ -79,11 +79,57 @@ function makeResponse(id: string, output: string): Response {
 	};
 }
 
-test("connectUrl 携带 features=dedup,upload_file", () => {
+test("connectUrl 携带 features=dedup,upload_file,auto_update", () => {
 	const url = connectUrl(CONFIG);
 	assert.equal(url.protocol, "wss:");
-	assert.equal(url.searchParams.get("features"), "dedup,upload_file");
+	assert.equal(
+		url.searchParams.get("features"),
+		"dedup,upload_file,auto_update",
+	);
 	assert.equal(url.searchParams.get("device"), CONFIG.deviceId);
+});
+
+test("收到 auto_update 事件时调用 onAutoUpdate 而不转发给 bridge.handle", async () => {
+	const sockets: FakeSocket[] = [];
+	const toggled: boolean[] = [];
+	let handleCalls = 0;
+
+	const dispose = connect(
+		CONFIG,
+		{
+			handle: async (req) => {
+				handleCalls++;
+				return makeResponse(req.id, "");
+			},
+		},
+		() => {},
+		{
+			createSocket: () => {
+				const ws = new FakeSocket();
+				sockets.push(ws);
+				return ws;
+			},
+			checkDevices: async () => [],
+			onAutoUpdate: (enabled) => {
+				toggled.push(enabled);
+			},
+			pingIntervalMs: 60_000,
+			deadAfterMs: 120_000,
+		},
+	);
+
+	try {
+		const ws = sockets[0];
+		assert.ok(ws);
+		ws.open();
+		ws.receive({ type: "auto_update", enabled: true });
+		ws.receive({ type: "auto_update", enabled: false });
+		await sleep(10);
+		assert.deepEqual(toggled, [true, false]);
+		assert.equal(handleCalls, 0);
+	} finally {
+		dispose();
+	}
 });
 
 test("请求执行途中断线重连后收到重发，不重复执行并把结果发往新连接", async () => {
