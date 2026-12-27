@@ -26,6 +26,7 @@ ${PAGE_HEAD}
 	#devices { overflow: visible; }
 	#devices .status-on { color: var(--ok); font-weight: 500; }
 	#devices .row-actions:has(.switch) { align-items: center; gap: 14px; }
+	#devices .device-switches { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
 	#devices .row-divider { width: 1px; height: 16px; background: var(--border); flex: none; }
 	.switch { position: relative; display: inline-flex; align-items: center; gap: 8px; min-height: 32px; font-size: 12px; line-height: 1;
 		color: var(--muted); cursor: pointer; user-select: none; white-space: nowrap; transition: color .15s; }
@@ -93,7 +94,9 @@ ${PAGE_HEAD}
 	.url-key-foot { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
 		padding-top: 14px; border-top: 1px solid var(--border); }
 	.add-tabs { margin-top: 0; }
-	.add-options { margin-top: 14px; }
+	.add-options { margin-top: 14px; display: flex; gap: 18px; flex-wrap: wrap; }
+	.check:has(input:disabled) { opacity: .5; cursor: not-allowed; }
+	.check input[type="checkbox"]:disabled { cursor: not-allowed; }
 	@media (max-width: 640px) {
 		.top .user { gap: 12px; }
 		.modal-foot:has(.modal-links) { flex-wrap: wrap; }
@@ -300,6 +303,7 @@ ${EMAIL_AUTH_VIEWS}
 			</div>
 			<div class="add-options">
 				<label class="check"><input type="checkbox" id="add-autostart" checked><span>开机后自动在后台运行</span></label>
+				<label class="check"><input type="checkbox" id="add-autoupdate"><span>自动更新</span></label>
 			</div>
 			<p class="note">登录命令只显示一次；关闭后若未完成连接，可取消后重新添加。</p>
 			<div class="modal-foot">
@@ -584,6 +588,19 @@ function renderDevices() {
 	const keys = new Map(me.keys.map((key) => [key.id, key]));
 	const rows = me.devices.map((device) => {
 		const key = keys.get(device.keyId);
+		const autoUpdate = el("input", { type: "checkbox", checked: device.autoUpdateEnabled });
+		autoUpdate.setAttribute("role", "switch");
+		autoUpdate.onchange = () => act(autoUpdate, async () => {
+			try {
+				await api("me/devices/" + device.id + "/auto-update", { enabled: autoUpdate.checked });
+				toast(autoUpdate.checked ? "已开启自动更新" : "已关闭自动更新");
+			} catch (error) {
+				autoUpdate.checked = device.autoUpdateEnabled;
+				throw error;
+			}
+		});
+		const autoUpdateLabel = el("label", { className: "switch" }, el("span", { textContent: "自动更新" }), autoUpdate);
+		autoUpdateLabel.dataset.tip = "后台运行时自动更新 pi-bridge 并重启服务";
 		const delegation = el("input", { type: "checkbox", checked: device.delegationEnabled });
 		delegation.setAttribute("role", "switch");
 		delegation.onchange = () => act(delegation, async () => {
@@ -611,7 +628,7 @@ function renderDevices() {
 				details && " · " + details,
 			],
 			actions: [
-				delegationLabel,
+				el("div", { className: "device-switches" }, autoUpdateLabel, delegationLabel),
 				el("span", { className: "row-divider" }),
 				button("移除", "", async () => {
 				if (!await confirmDialog({
@@ -839,6 +856,8 @@ $("open-add").onclick = () => {
 	$("add-form").hidden = false;
 	$("add-form").reset();
 	$("add-autostart").checked = true;
+	$("add-autoupdate").checked = false;
+	$("add-autoupdate").disabled = false;
 	selectAddTab(defaultAddTab());
 	$("add-commands").hidden = true;
 	openModal("modal-add");
@@ -860,7 +879,14 @@ function renderAddCommands() {
 	if (!addSession) return;
 	const { token, name } = addSession;
 	const autostart = $("add-autostart").checked;
-	const modeFlag = autostart ? "--service" : "--start";
+	if (!autostart) {
+		$("add-autoupdate").checked = false;
+		$("add-autoupdate").disabled = true;
+	} else {
+		$("add-autoupdate").disabled = false;
+	}
+	const autoUpdate = autostart && $("add-autoupdate").checked;
+	const modeFlag = autostart ? "--service" + (autoUpdate ? " --auto-update" : "") : "--start";
 
 	const unixCmd = "curl -fsSL " + location.origin + "/install.sh | sh -s -- --server " + location.origin + " --token " + token
 		+ (name ? " --name " + posixQuote(name) : "") + " " + modeFlag;
@@ -873,6 +899,7 @@ function renderAddCommands() {
 	const npmSteps = [
 		["安装 Pi 和 pi-bridge（需 Node.js 22.19+，已安装可跳过）", "npm install -g --ignore-scripts @earendil-works/pi-coding-agent @zgccrui/pi-bridge"],
 		["登录", "pi-bridge login " + location.origin + " " + token + (name ? " --name " + shellQuote(name) : "")],
+		...(autoUpdate ? [["开启自动更新", "pi-bridge auto-update on"]] : []),
 		["启动", autostart ? "pi-bridge service install" : "pi-bridge start"],
 	];
 	$("add-npm-steps").replaceChildren(...npmSteps.map(([label, command]) =>
@@ -880,6 +907,7 @@ function renderAddCommands() {
 }
 
 $("add-autostart").onchange = renderAddCommands;
+$("add-autoupdate").onchange = renderAddCommands;
 
 function setWaiting(device) {
 	$("add-waiting").className = "waiting" + (device ? " done" : "");

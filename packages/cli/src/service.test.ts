@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { SERVICE_LOG_ENV } from "./config.ts";
 import {
+	buildServiceRestartPlan,
 	escapeSystemdArg,
 	escapeSystemdPath,
 	formatSystemdEnv,
@@ -94,7 +95,7 @@ test("escapeSystemdArg、escapeSystemdPath 与 systemdUnit 正确转义并使用
 	const lines = unit.split("\n");
 	assert.ok(
 		lines.includes(
-			'ExecStart="/opt/node 24/bin/node" "/home/my user/100%%/pi \\"bridge\\"\\\\main.js" start',
+			'ExecStart="/opt/node 24/bin/node" "/home/my user/100%%/pi \\"bridge\\"\\\\main.js" start --service',
 		),
 	);
 	assert.ok(
@@ -116,7 +117,36 @@ test("launchdPlist 对路径和环境变量进行 XML 转义且使用独立 stde
 	);
 	assert.ok(plist.includes("<string>/opt/a&amp;b/node</string>"));
 	assert.ok(plist.includes("<string>/opt/&lt;pi&gt;/main.js</string>"));
+	assert.ok(plist.includes("<string>--service</string>"));
 	assert.ok(plist.includes("<string>a&amp;b&lt;c&gt;&quot;d&quot;</string>"));
 	assert.ok(!plist.includes("<key>StandardOutPath</key>"));
 	assert.ok(plist.includes("service-err.log</string>"));
+});
+
+test("buildServiceRestartPlan 为 macOS、Linux、Windows 生成各自的自重启计划", () => {
+	const mac = buildServiceRestartPlan("darwin", 501);
+	assert.deepEqual(mac, {
+		mode: "signal",
+		command: "launchctl",
+		args: ["kickstart", "-k", "gui/501/dev.pi-bridge"],
+	});
+
+	const linux = buildServiceRestartPlan("linux");
+	assert.deepEqual(linux, {
+		mode: "signal",
+		command: "systemctl",
+		args: ["--user", "restart", "--no-block", "pi-bridge.service"],
+	});
+
+	const win = buildServiceRestartPlan("win32");
+	assert.equal(win.mode, "detached-windows");
+	assert.equal(win.command, "powershell.exe");
+	assert.ok(win.args.some((arg) => arg.includes("Win32_Process")));
+	assert.ok(
+		win.args.some((arg) => arg.includes("schtasks /Run /TN pi-bridge")),
+	);
+	assert.equal(win.fallbackCommand, "cmd.exe");
+	assert.ok(
+		win.fallbackArgs.some((arg) => arg.includes("schtasks /Run /TN pi-bridge")),
+	);
 });

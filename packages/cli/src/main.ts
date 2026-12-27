@@ -16,16 +16,24 @@ import {
 	SERVICE_LOG_ENV,
 	saveConfig,
 } from "./config.ts";
-import { connect, fetchDevices } from "./connection.ts";
+import { connect, fetchDevices, setAutoUpdate } from "./connection.ts";
 import { findPi, loadPi, piProblem } from "./pi.ts";
 import {
 	installService,
+	restartCurrentService,
 	serviceInstalled,
 	serviceInstallHint,
 	serviceLogHint,
 	uninstallService,
 } from "./service.ts";
-import { installVersion, isNewer, latestVersion } from "./update.ts";
+import {
+	canSelfUpdate,
+	createAutoUpdater,
+	installVersion,
+	installVersionAsync,
+	isNewer,
+	latestVersion,
+} from "./update.ts";
 
 const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
@@ -40,6 +48,7 @@ const HELP = `pi-bridge ${pkg.version}
   pi-bridge status                    查看连接状态
   pi-bridge rename <电脑名称>         修改电脑名称
   pi-bridge update                    更新到最新版本
+  pi-bridge auto-update on|off        开启或关闭自动更新
 
 选项：
   --name <电脑名称>   登录时指定电脑名称，不指定时第一次登录会询问
@@ -61,7 +70,10 @@ try {
 	await main(positionals);
 } catch (error) {
 	const message = error instanceof Error ? error.message : String(error);
-	if (values.service || process.env[SERVICE_LOG_ENV] === "1") {
+	if (
+		(values.service && process.platform !== "linux") ||
+		process.env[SERVICE_LOG_ENV] === "1"
+	) {
 		process.env[SERVICE_LOG_ENV] = "1";
 		log(message);
 	} else {
@@ -92,6 +104,8 @@ async function main([command, ...args]: string[]): Promise<void> {
 			return rename(args);
 		case "update":
 			return update();
+		case "auto-update":
+			return autoUpdate(args);
 		default:
 			throw new Error(
 				`未知命令：${command}。运行 pi-bridge --help 查看可用命令`,
@@ -187,10 +201,17 @@ async function rename([name]: string[]): Promise<void> {
 }
 
 async function start(): Promise<void> {
+	const isService = Boolean(
+		values.service || process.env[SERVICE_LOG_ENV] === "1",
+	);
 	if (values.service) {
-		process.env[SERVICE_LOG_ENV] = "1";
+		if (process.platform !== "linux") {
+			process.env[SERVICE_LOG_ENV] = "1";
+		}
 		loadServiceEnv();
-		process.env[SERVICE_LOG_ENV] = "1";
+		if (process.platform !== "linux") {
+			process.env[SERVICE_LOG_ENV] = "1";
+		}
 	}
 	const config = requireConfig();
 	const pi = findPi();
@@ -206,24 +227,66 @@ async function start(): Promise<void> {
 	let stopping = false;
 	let disconnect: (() => void) | undefined;
 	let updateTimer: ReturnType<typeof setInterval> | undefined;
-	const stop = async () => {
+	const shutdownRuntime = async (): Promise<boolean> => {
 		if (stopping) {
-			return;
+			return false;
 		}
 		stopping = true;
+		updater.stop();
 		disconnect?.();
 		clearInterval(updateTimer);
 		await bridge.shutdown();
-		process.exit(0);
+		return true;
+	};
+	const updater = createAutoUpdater({
+		currentVersion: pkg.version,
+		canAutoUpdate: isService && canSelfUpdate(),
+		getLatestVersion: latestVersion,
+		isAutoUpdateEnabled: async () => {
+			const devices = await fetchDevices(config);
+			if (!Array.isArray(devices)) {
+				return undefined;
+			}
+			return Boolean(
+				devices.find((d) => d.id === config.deviceId)?.autoUpdateEnabled,
+			);
+		},
+		install: installVersionAsync,
+		isBusy: () => bridge.hasPendingWork(),
+		restart: async () => {
+			if (!(await shutdownRuntime())) {
+				return;
+			}
+			process.removeAllListeners("SIGINT");
+			process.removeAllListeners("SIGTERM");
+			if (process.platform !== "win32") {
+				process.removeAllListeners("SIGHUP");
+			}
+			process.on("SIGTERM", () => process.exit(0));
+			await restartCurrentService();
+		},
+		log,
+	});
+	bridge.onIdle = () => updater.onIdle();
+	const stop = async () => {
+		if (await shutdownRuntime()) {
+			process.exit(0);
+		}
 	};
 	process.on("SIGINT", stop);
 	process.on("SIGTERM", stop);
 	if (process.platform !== "win32") {
 		process.on("SIGHUP", stop);
 	}
-	disconnect = connect(config, bridge, stop);
-	void notifyUpdate();
-	updateTimer = setInterval(notifyUpdate, UPDATE_CHECK_INTERVAL_MS);
+	disconnect = connect(config, bridge, stop, {
+		onAutoUpdate: (enabled) => {
+			void updater.onRemoteToggle(enabled);
+		},
+	});
+	void updater.check();
+	updateTimer = setInterval(() => {
+		void updater.check();
+	}, UPDATE_CHECK_INTERVAL_MS);
 }
 
 /** 加载后台服务保存的环境变量（用于 Windows 计划任务）。 */
@@ -249,10 +312,33 @@ function loadServiceEnv(): void {
 	}
 }
 
-async function notifyUpdate(): Promise<void> {
-	const latest = await latestVersion();
-	if (latest && isNewer(latest, pkg.version)) {
-		log(`发现新版本 ${latest}，运行 pi-bridge update 更新`);
+async function autoUpdate([state]: string[]): Promise<void> {
+	if (state !== "on" && state !== "off") {
+		throw new Error("用法：pi-bridge auto-update on | off");
+	}
+	const config = requireConfig();
+	const enabled = state === "on";
+	const result = await setAutoUpdate(config, enabled);
+	if (result === undefined) {
+		throw new Error("无法连接到服务，请检查网络后重试");
+	}
+	if (result === 401) {
+		throw new Error("密钥无效、已被吊销或用户已被禁用");
+	}
+	if (result === 403) {
+		throw new Error("这个密钥不能用来连接电脑，请在账号页添加电脑后重新登录");
+	}
+	if (result === 404) {
+		throw new Error("服务端版本过旧，不支持自动更新，请先更新服务端");
+	}
+	if (result !== true) {
+		throw new Error("服务暂时不可用，请稍后重试");
+	}
+	console.log(enabled ? "已开启自动更新" : "已关闭自动更新");
+	if (enabled && !serviceInstalled()) {
+		console.log(
+			"运行 pi-bridge service install 开启后台运行后，自动更新才会生效",
+		);
 	}
 }
 
@@ -311,12 +397,18 @@ async function status(): Promise<void> {
 		latest && isNewer(latest, pkg.version)
 			? `${pkg.version}（可更新到 ${latest}，运行 pi-bridge update）`
 			: pkg.version;
+	const autoUpdateStatus = !Array.isArray(devices)
+		? "未知"
+		: devices.find((d) => d.id === config.deviceId)?.autoUpdateEnabled
+			? "已开启"
+			: "未开启";
 	console.log(`版本：${version}
 Pi：${piProblem(pi) ?? pi?.version}
 服务地址：${config.server}
 电脑名称：${config.deviceName}
 连接状态：${connection}
 开机自动运行：${serviceInstalled() ? "已开启" : "未开启"}
+自动更新：${autoUpdateStatus}
 
 ${connectorHint(config)}`);
 }

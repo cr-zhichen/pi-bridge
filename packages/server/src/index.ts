@@ -1,6 +1,6 @@
 import { ACCOUNT_ROUTES, handleAccount } from "./account.ts";
 import { handleAdmin } from "./admin.ts";
-import { jsonError, notFound } from "./http.ts";
+import { jsonError, notFound, readJson } from "./http.ts";
 import { handleInstallScript } from "./install-scripts.ts";
 import { handleMcp } from "./mcp.ts";
 import { providerFor } from "./oauth.ts";
@@ -16,6 +16,7 @@ export { Registry, UserHub };
 const KEY_ACTIONS = new Map<string, Scope>([
 	["connect", "device"],
 	["devices", "device"],
+	["auto-update", "device"],
 	["mcp", "connector"],
 ]);
 
@@ -30,6 +31,7 @@ const KEY_ACTIONS = new Map<string, Scope>([
  * - /<密钥>/mcp          带密钥的 MCP 地址，给不支持 OAuth 的客户端，需要连接器密钥
  * - /<密钥>/connect      本机 CLI 的 WebSocket 连接，需要设备密钥
  * - /<密钥>/devices      该用户的设备列表，CLI 的 login 和 status 使用，需要设备密钥
+ * - /<密钥>/auto-update  本机 CLI 设置自动更新开关，需要设备密钥
  */
 const routes = {
 	async fetch(
@@ -87,6 +89,28 @@ const routes = {
 			}
 			case "devices":
 				return Response.json(await hubOf(env, auth.userId).listDevices());
+			case "auto-update": {
+				if (request.method !== "POST") {
+					return notFound();
+				}
+				const body = await readJson(request);
+				if (
+					typeof body.deviceId !== "string" ||
+					!/^[a-z0-9]{8,32}$/.test(body.deviceId) ||
+					typeof body.enabled !== "boolean"
+				) {
+					return jsonError("请求参数无效");
+				}
+				await hubOf(env, auth.userId).setDeviceAutoUpdate({
+					deviceId: body.deviceId,
+					keyId: auth.keyId,
+					name: typeof body.name === "string" ? body.name.trim() : "",
+					platform: typeof body.platform === "string" ? body.platform : "",
+					version: typeof body.version === "string" ? body.version : "",
+					enabled: body.enabled,
+				});
+				return Response.json({});
+			}
 			default:
 				if (
 					(await hubOf(env, auth.userId).connectorAccess(auth.keyId, true)) ===

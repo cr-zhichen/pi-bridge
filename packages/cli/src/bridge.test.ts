@@ -1087,3 +1087,137 @@ test("upload_file 慢上传超时返回 running，后续 cancel 中止上传并�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+test("hasPendingWork 与 onIdle：短任务结束立即空闲；后台长任务需等 wait 取走最终结果才空闲", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-bridge-idle-"));
+	let finishSlowRun!: () => void;
+	const slowRunGate = new Promise<void>((resolve) => {
+		finishSlowRun = resolve;
+	});
+	const pi = createMockPi({
+		bashExec: async (command, _cwd, { onData }) => {
+			if (command === "fast") {
+				onData(Buffer.from("ok\n"));
+				return { exitCode: 0 };
+			}
+			await slowRunGate;
+			onData(Buffer.from("slow-done\n"));
+			return { exitCode: 0 };
+		},
+	});
+	const bridge = new Bridge("dev1", pi, 30);
+	let idleCount = 0;
+	bridge.onIdle = () => {
+		idleCount++;
+	};
+
+	try {
+		assert.equal(bridge.hasPendingWork(), false);
+		const { sessionId } = expectOk<"open_session">(
+			await send(bridge, "open_session", { cwd: dir }),
+		);
+		assert.equal(bridge.hasPendingWork(), false);
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		const idleAfterOpen = idleCount;
+
+		// 1. 短任务在 waitMs 内完成并交付 done 结果，结束即空闲并异步触发 onIdle
+		const fast = expectOk<"run">(
+			await send(bridge, "run", {
+				sessionId,
+				command: "fast",
+				jobId: makeJobId("fast"),
+			}),
+		);
+		assert.equal(fast.status, "done");
+		assert.equal(bridge.hasPendingWork(), false);
+		// onIdle 必须延迟到请求返回值交回调用方之后触发，避免提前断开连接丢弃最后一个响应
+		assert.equal(idleCount, idleAfterOpen);
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		assert.equal(idleCount, idleAfterOpen + 1);
+
+		// 2. 长任务超过 waitMs 返回 running：运行中与后台刚结束但未被 wait 取走前均保持忙碌
+		const slowJobId = makeJobId("slow");
+		const running = expectOk<"run">(
+			await send(bridge, "run", {
+				sessionId,
+				command: "slow",
+				jobId: slowJobId,
+			}),
+		);
+		assert.equal(running.status, "running");
+		assert.equal(bridge.hasPendingWork(), true);
+
+		finishSlowRun();
+		await bridge.jobs.get(slowJobId)?.done;
+		assert.equal(bridge.jobs.get(slowJobId)?.finished, true);
+		assert.equal(
+			bridge.hasPendingWork(),
+			true,
+			"最终 done 结果未被 wait 取走前不应判定为空闲",
+		);
+
+		const idleBeforeWait = idleCount;
+		const collected = expectOk<"wait">(
+			await send(bridge, "wait", { jobId: slowJobId, waitMs: 0 }),
+		);
+		assert.equal(collected.status, "done");
+		assert.match(collected.output, /slow-done/);
+		assert.equal(bridge.hasPendingWork(), false);
+		assert.equal(idleCount, idleBeforeWait);
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		assert.equal(idleCount, idleBeforeWait + 1);
+
+		// 3. 未被 wait 取走的任务随空闲会话一并清理后也应触发 onIdle
+		const orphanJobId = makeJobId("orphan");
+		let finishOrphan!: () => void;
+		const orphanGate = new Promise<void>((resolve) => {
+			finishOrphan = resolve;
+		});
+		const orphanBridge = new Bridge(
+			"dev1",
+			createMockPi({
+				bashExec: async () => {
+					await orphanGate;
+					return { exitCode: 0 };
+				},
+			}),
+			20,
+		);
+		let orphanIdle = 0;
+		orphanBridge.onIdle = () => {
+			orphanIdle++;
+		};
+		try {
+			const { sessionId: orphanSid } = expectOk<"open_session">(
+				await send(orphanBridge, "open_session", { cwd: dir }),
+			);
+			await new Promise<void>((resolve) => setImmediate(resolve));
+			const orphanRunning = expectOk<"run">(
+				await send(orphanBridge, "run", {
+					sessionId: orphanSid,
+					command: "orphan",
+					jobId: orphanJobId,
+				}),
+			);
+			assert.equal(orphanRunning.status, "running");
+			finishOrphan();
+			await orphanBridge.jobs.get(orphanJobId)?.done;
+			assert.equal(orphanBridge.hasPendingWork(), true);
+			const idleBeforeSweep = orphanIdle;
+			const session = orphanBridge.sessions.get(orphanSid);
+			assert.ok(session);
+			session.lastUsed = Date.now() - 31 * 60_000;
+			(orphanBridge as unknown as { sweep: () => void }).sweep();
+			assert.equal(orphanBridge.hasPendingWork(), false);
+			await new Promise<void>((resolve) => setImmediate(resolve));
+			assert.equal(orphanIdle, idleBeforeSweep + 1);
+		} finally {
+			finishOrphan();
+			await orphanBridge.shutdown();
+		}
+	} finally {
+		finishSlowRun();
+		await bridge.shutdown();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

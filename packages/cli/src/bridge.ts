@@ -82,6 +82,8 @@ interface Job {
 	exitCode?: number | null;
 	result?: { text: string; images?: Image[]; isError: boolean };
 	resultDelivered: boolean;
+	/** 任务结束后的最终 done 状态是否已被取走。 */
+	finalDelivered: boolean;
 	/** delegate：等待返回的进度。 */
 	progress: string[];
 	delegationId?: string;
@@ -96,8 +98,11 @@ export class Bridge {
 	sessions = new Map<string, Session>();
 	private pendingSessions = new Map<string, Promise<Session>>();
 	private activeDelegations = new Map<string, string>();
+	private activeRequests = 0;
 	private shuttingDown = false;
+	private idleTimer: NodeJS.Immediate | undefined;
 	private lastLogSweepAt: number;
+	onIdle?: () => void;
 	jobs = new Map<string, Job>();
 	sweeper: NodeJS.Timeout;
 
@@ -119,6 +124,7 @@ export class Bridge {
 				error: "pi-bridge 正在退出，请稍后重试。",
 			};
 		}
+		this.activeRequests++;
 		log(describe(request));
 		try {
 			const result = await this.dispatch(request);
@@ -126,13 +132,47 @@ export class Bridge {
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
 			return { type: "response", id: request.id, ok: false, error: message };
+		} finally {
+			this.activeRequests--;
+			this.notifyIdleIfReady();
 		}
+	}
+
+	/** 是否有正在处理的请求、运行中任务，或已结束但尚未取走最终结果的任务。 */
+	hasPendingWork(): boolean {
+		if (this.activeRequests > 0) {
+			return true;
+		}
+		for (const job of this.jobs.values()) {
+			if (!job.finished || !job.finalDelivered) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/** 延迟到当前请求响应发回 WebSocket 之后再通知空闲，避免同步关闭连接截断最后一个响应。 */
+	private notifyIdleIfReady(): void {
+		if (this.shuttingDown || this.idleTimer || this.hasPendingWork()) {
+			return;
+		}
+		this.idleTimer = setImmediate(() => {
+			this.idleTimer = undefined;
+			if (!this.shuttingDown && !this.hasPendingWork()) {
+				this.onIdle?.();
+			}
+		});
+		this.idleTimer.unref();
 	}
 
 	/** 退出前停止所有任务，避免留下子进程；再关闭会话，让扩展清理资源。 */
 	async shutdown(): Promise<void> {
 		this.shuttingDown = true;
 		clearInterval(this.sweeper);
+		if (this.idleTimer) {
+			clearImmediate(this.idleTimer);
+			this.idleTimer = undefined;
+		}
 		for (const job of this.jobs.values()) {
 			job.abort.abort();
 		}
@@ -859,6 +899,9 @@ export class Bridge {
 	}
 
 	private collect(job: Job): JobResult {
+		if (job.finished) {
+			job.finalDelivered = true;
+		}
 		const base = {
 			jobId: job.id,
 			kind: job.kind,
@@ -930,6 +973,7 @@ export class Bridge {
 			written: 0,
 			delivered: 0,
 			resultDelivered: false,
+			finalDelivered: false,
 			progress: [],
 		};
 		this.jobs.set(id, job);
@@ -965,6 +1009,7 @@ export class Bridge {
 
 	private sweep(): void {
 		const now = Date.now();
+		let removedJob = false;
 		for (const job of this.jobs.values()) {
 			if (
 				job.finished &&
@@ -973,16 +1018,23 @@ export class Bridge {
 			) {
 				this.jobs.delete(job.id);
 				job.session.jobs.delete(job.id);
+				removedJob = true;
 			}
 		}
-		this.releaseIdleSessions(now);
+		if (this.releaseIdleSessions(now)) {
+			removedJob = true;
+		}
 		if (now - this.lastLogSweepAt >= JOB_LOG_SWEEP_INTERVAL_MS) {
 			removeOldJobLogs();
 			this.lastLogSweepAt = now;
 		}
+		if (removedJob) {
+			this.notifyIdleIfReady();
+		}
 	}
 
-	private releaseIdleSessions(now = Date.now()): void {
+	private releaseIdleSessions(now = Date.now()): boolean {
+		let removedJob = false;
 		for (const session of this.sessions.values()) {
 			const running = [...session.jobs].some(
 				(id) => !this.jobs.get(id)?.finished,
@@ -991,12 +1043,15 @@ export class Bridge {
 				continue;
 			}
 			for (const id of session.jobs) {
-				this.jobs.delete(id);
+				if (this.jobs.delete(id)) {
+					removedJob = true;
+				}
 			}
 			this.sessions.delete(session.id);
 			void closePiSession(session.pi);
 			log(`释放空闲会话 ${session.cwd}`);
 		}
+		return removedJob;
 	}
 
 	/** 会话 ID 以设备 ID 开头，Worker 据此转发；任务 ID 由 Worker 生成。 */
