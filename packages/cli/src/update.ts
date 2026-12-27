@@ -1,7 +1,25 @@
 import { execFileSync } from "node:child_process";
+import { realpathSync } from "node:fs";
+import { posix, win32 } from "node:path";
 import pkg from "../package.json" with { type: "json" };
+import { DATA_DIR } from "./config.ts";
 
 const LATEST_URL = `https://registry.npmjs.org/${pkg.name.replace("/", "%2f")}/latest`;
+
+export interface NpmUpdatePlan {
+	command: string;
+	args: string[];
+	envPath: string;
+	shell: boolean;
+}
+
+export interface NpmUpdatePlanOptions {
+	mainPath?: string;
+	dataDir?: string;
+	execPath?: string;
+	pathEnv?: string;
+	platform?: NodeJS.Platform;
+}
 
 /** 查询 npm 上最新的正式版本；网络不通或查询失败时返回 undefined。 */
 export async function latestVersion(): Promise<string | undefined> {
@@ -34,13 +52,90 @@ export function isNewer(candidate: string, current: string): boolean {
 	return candidatePre === undefined && currentPre !== undefined;
 }
 
-/** 用 npm 全局安装指定版本，npm 的输出直接显示在终端。 */
-export function installVersion(version: string): void {
+function safeRealpath(filePath: string): string {
+	if (!filePath) {
+		return "";
+	}
 	try {
-		execFileSync("npm", ["install", "-g", `${pkg.name}@${version}`], {
+		return realpathSync(filePath);
+	} catch {
+		return filePath;
+	}
+}
+
+/**
+ * 计算 npm 升级命令：
+ * - 位于 ~/.pi-bridge/prefix 托管安装目录内时，使用对应 --prefix 原地更新；
+ * - 始终将当前 node 所在目录置于 PATH 首位，优先使用同目录自带的 npm，
+ *   同时避免 Windows shell: true 下把含空格的绝对路径作为命令名。
+ */
+export function buildNpmUpdatePlan(
+	version: string,
+	options: NpmUpdatePlanOptions = {},
+): NpmUpdatePlan {
+	const platform = options.platform ?? process.platform;
+	const pathMod = platform === "win32" ? win32 : posix;
+	const mainPath = options.mainPath ?? safeRealpath(process.argv[1] ?? "");
+	const dataDir = options.dataDir ?? DATA_DIR;
+	const execPath = options.execPath ?? process.execPath;
+	const pathEnv = options.pathEnv ?? process.env.PATH ?? "";
+
+	const managedPrefix = pathMod.resolve(dataDir, "prefix");
+	let inManagedPrefix = false;
+	if (mainPath) {
+		const normalizedMain = pathMod.resolve(mainPath);
+		const rel =
+			platform === "win32"
+				? pathMod.relative(
+						managedPrefix.toLowerCase(),
+						normalizedMain.toLowerCase(),
+					)
+				: pathMod.relative(managedPrefix, normalizedMain);
+		inManagedPrefix =
+			rel !== "" &&
+			rel !== ".." &&
+			!rel.startsWith(`..${pathMod.sep}`) &&
+			!pathMod.isAbsolute(rel);
+	}
+
+	const args = inManagedPrefix
+		? [
+				"install",
+				"-g",
+				"--ignore-scripts",
+				"--no-fund",
+				"--no-audit",
+				"--prefix",
+				managedPrefix,
+				`${pkg.name}@${version}`,
+			]
+		: ["install", "-g", `${pkg.name}@${version}`];
+
+	const execDir = execPath ? pathMod.dirname(execPath) : "";
+	const sep = platform === "win32" ? ";" : ":";
+	const envPath = execDir
+		? pathEnv
+			? `${execDir}${sep}${pathEnv}`
+			: execDir
+		: pathEnv;
+
+	return {
+		command: "npm",
+		args,
+		envPath,
+		// Windows 上 npm 是 npm.cmd，需要通过 shell 运行
+		shell: platform === "win32",
+	};
+}
+
+/** 用 npm 全局或托管前缀安装指定版本，npm 的输出直接显示在终端。 */
+export function installVersion(version: string): void {
+	const plan = buildNpmUpdatePlan(version);
+	try {
+		execFileSync(plan.command, plan.args, {
 			stdio: "inherit",
-			// Windows 上 npm 是 npm.cmd，需要通过 shell 运行
-			shell: process.platform === "win32",
+			shell: plan.shell,
+			env: { ...process.env, PATH: plan.envPath },
 		});
 	} catch {
 		throw new Error("安装失败，请根据上面 npm 的输出处理后重试");

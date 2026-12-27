@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
+import { homedir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
@@ -74,13 +75,32 @@ export function findPi(): LocalPi | undefined {
 			}
 		}
 	}
+	const agentDir =
+		process.env.PI_CODING_AGENT_DIR?.trim() || join(homedir(), ".pi", "agent");
+	for (const name of names) {
+		const command = join(agentDir, "bin", name);
+		if (!existsSync(command)) {
+			continue;
+		}
+		const found = packageOf(command);
+		if (found) {
+			return found;
+		}
+	}
 	return findPiInGlobalRoots();
 }
 
 /** 本机 Pi 不可用时的提示；可用时返回 undefined。 */
-export function piProblem(pi: LocalPi | undefined): string | undefined {
+export function piProblem(
+	pi: LocalPi | undefined,
+	platform: NodeJS.Platform = process.platform,
+): string | undefined {
 	if (!pi) {
-		return "这台电脑上没有找到 Pi。请先安装 Pi：https://pi.dev";
+		const installCommand =
+			platform === "win32"
+				? 'powershell -c "irm https://pi.dev/install.ps1 | iex"'
+				: "curl -fsSL https://pi.dev/install.sh | sh";
+		return `这台电脑上没有找到 Pi。请先运行 ${installCommand} 安装 Pi`;
 	}
 	if (isNewer(MIN_PI_VERSION, pi.version)) {
 		return `这台电脑上的 Pi 版本是 ${pi.version}，pi-bridge 需要 ${MIN_PI_VERSION} 或更高版本。运行 pi update 升级 Pi`;

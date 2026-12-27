@@ -1,6 +1,7 @@
 import { ACCOUNT_ROUTES, handleAccount } from "./account.ts";
 import { handleAdmin } from "./admin.ts";
 import { jsonError, notFound } from "./http.ts";
+import { handleInstallScript } from "./install-scripts.ts";
 import { handleMcp } from "./mcp.ts";
 import { providerFor } from "./oauth.ts";
 import { Registry, type Scope } from "./registry.ts";
@@ -24,6 +25,7 @@ const KEY_ACTIONS = new Map<string, Scope>([
  * - /authorize、/oauth/...、/.well-known/...  OAuth 授权与发现
  * - /login、/account、/api/...  用户的账号页，使用用户名和密码登录
  * - /admin               管理页，使用 ADMIN_KEY 登录
+ * - /install.sh、/install.ps1  本机一键安装脚本
  * - /transfers/<文件 ID> 临时文件上传与下载，使用对应的短效令牌
  * - /<密钥>/mcp          带密钥的 MCP 地址，给不支持 OAuth 的客户端，需要连接器密钥
  * - /<密钥>/connect      本机 CLI 的 WebSocket 连接，需要设备密钥
@@ -40,6 +42,12 @@ const routes = {
 
 		if (parts.length === 0) {
 			return redirect("/account");
+		}
+		if (
+			parts.length === 1 &&
+			(parts[0] === "install.sh" || parts[0] === "install.ps1")
+		) {
+			return handleInstallScript(request, parts[0]);
 		}
 		if (parts[0] === "admin") {
 			return handleAdmin(request, env, parts.slice(1));
