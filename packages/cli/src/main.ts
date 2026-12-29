@@ -39,6 +39,7 @@ import {
 } from "./update.ts";
 
 const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const PI_CHECK_INTERVAL_MS = 60 * 1000;
 
 const HELP = `pi-bridge ${pkg.version}
 让网页版 AI 调用这台电脑上的 Pi。
@@ -244,6 +245,7 @@ async function start(): Promise<void> {
 	let stopping = false;
 	let disconnect: (() => void) | undefined;
 	let updateTimer: ReturnType<typeof setInterval> | undefined;
+	let piTimer: ReturnType<typeof setInterval> | undefined;
 	const shutdownRuntime = async (): Promise<boolean> => {
 		if (stopping) {
 			return false;
@@ -252,6 +254,7 @@ async function start(): Promise<void> {
 		updater.stop();
 		disconnect?.();
 		clearInterval(updateTimer);
+		clearInterval(piTimer);
 		await bridge.shutdown();
 		return true;
 	};
@@ -304,6 +307,22 @@ async function start(): Promise<void> {
 	updateTimer = setInterval(() => {
 		void updater.check();
 	}, UPDATE_CHECK_INTERVAL_MS);
+
+	// 已加载的 Pi 无法在进程内更换，升级后需要重启才能用上新版本
+	let knownPiVersion = pi.version;
+	piTimer = setInterval(() => {
+		const current = findPi();
+		if (!current || current.version === knownPiVersion || piProblem(current)) {
+			return;
+		}
+		knownPiVersion = current.version;
+		if (isService) {
+			log(`Pi 已更新到 ${current.version}，空闲时会自动重启后台服务`);
+			updater.restartWhenIdle();
+		} else {
+			log(`Pi 已更新到 ${current.version}，重新运行 pi-bridge start 后生效`);
+		}
+	}, PI_CHECK_INTERVAL_MS);
 }
 
 /** 加载后台服务保存的环境变量（用于 Windows 计划任务）。 */

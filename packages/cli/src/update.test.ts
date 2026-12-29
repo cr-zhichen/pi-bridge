@@ -329,3 +329,57 @@ test("createAutoUpdater 并发开关：检查期间开启不丢失，检查期�
 	assert.equal(installedB, 0);
 	assert.equal(restartsB, 0);
 });
+
+test("createAutoUpdater 请求重启：忙碌时等到空闲，安装更新期间等到安装结束", async () => {
+	// 1. 没有新版本也能重启，忙碌时等 onIdle
+	let busy = true;
+	let restarts = 0;
+	const updater = createAutoUpdater({
+		currentVersion: "0.17.0",
+		canAutoUpdate: true,
+		getLatestVersion: async () => "0.17.0",
+		isAutoUpdateEnabled: async () => false,
+		install: async () => {},
+		isBusy: () => busy,
+		restart: () => {
+			restarts++;
+		},
+		log: () => {},
+	});
+	updater.restartWhenIdle();
+	assert.equal(restarts, 0);
+	busy = false;
+	updater.onIdle();
+	assert.equal(restarts, 1);
+
+	// 2. 正在安装更新时不重启，避免留下不完整的安装
+	let finishInstall!: () => void;
+	const events: string[] = [];
+	const installing = createAutoUpdater({
+		currentVersion: "0.16.0",
+		canAutoUpdate: true,
+		getLatestVersion: async () => "0.17.0",
+		isAutoUpdateEnabled: async () => true,
+		install: () =>
+			new Promise<void>((resolve) => {
+				events.push("开始安装");
+				finishInstall = () => {
+					events.push("安装完成");
+					resolve();
+				};
+			}),
+		isBusy: () => false,
+		restart: () => {
+			events.push("重启");
+		},
+		log: () => {},
+	});
+	const check = installing.check();
+	await new Promise<void>((resolve) => setImmediate(resolve));
+	installing.restartWhenIdle();
+	installing.onIdle();
+	assert.deepEqual(events, ["开始安装"]);
+	finishInstall();
+	await check;
+	assert.deepEqual(events, ["开始安装", "安装完成", "重启"]);
+});
