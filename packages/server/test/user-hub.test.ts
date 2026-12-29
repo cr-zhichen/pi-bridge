@@ -1224,4 +1224,49 @@ describe("UserHub 与 MCP 协议集成测试", { concurrency: true }, () => {
 			legacyDev.close();
 		}
 	});
+
+	test("read_only_call 可以读取文件，拒绝修改类工具且不发给电脑", async () => {
+		const { cookie } = await createActiveUser(srv.worker, "hub-read-only");
+		const devKey = await createKey(srv.worker, cookie, {
+			type: "device",
+			name: "read-only-dev",
+		});
+		const connKey = await createKey(srv.worker, cookie, {
+			type: "connector",
+			name: "read-only-conn",
+			accessMode: "all",
+		});
+		const device = await connectDevice(srv.worker, devKey.token, {
+			device: "devreadonly1",
+			name: "Read Only Mac",
+		});
+		try {
+			const callReadOnly = (tool: string) =>
+				callMcpTool(srv.worker, connKey.token, "read_only_call", {
+					session_id: "devreadonly1.s1",
+					tool,
+					args: { path: "README.md" },
+				});
+
+			for (const tool of ["write", "edit", "bash"]) {
+				assert.equal((await callReadOnly(tool)).isError, true);
+			}
+
+			// 电脑收到的第一个请求就是读取，说明前面的调用没有转发
+			const reading = callReadOnly("read");
+			const request = await device.nextRequest();
+			assert.equal(request.op, "call");
+			assert.equal(request.params.tool, "read");
+			device.respond(request.id, {
+				jobId: request.params.jobId,
+				kind: "call",
+				status: "done",
+				output: "readme-content",
+				elapsedMs: 5,
+			});
+			assert.match(mcpText(await reading), /readme-content/);
+		} finally {
+			device.close();
+		}
+	});
 });
