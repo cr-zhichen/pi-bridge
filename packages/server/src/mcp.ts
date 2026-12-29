@@ -32,12 +32,12 @@ const SESSION_ID = z.string().describe("open_session 返回的 session_id");
 const INSTRUCTIONS = `pi-bridge 让你在用户的电脑上读写文件、运行命令，并使用电脑上 Pi 已安装的工具和 Skills。
 
 1. 操作电脑前，先调用 open_session 打开目录，需要 session_id 时使用它返回的值；有多台电脑或不确定电脑名称时，可先调用 list_devices 查看。
-2. open_session 会列出该目录适用的项目说明文件（如 AGENTS.md），开始工作前先用 call 调用 read 读取它们。
-3. open_session 还会列出电脑上可用的 Skills。任务符合某个 Skill 的描述时，先用 call 调用 read 读取它的 SKILL.md，再按说明操作。
-4. 运行命令用 run；读取、搜索、修改文件用 call 调用 read、grep、find、ls、edit、write。
+2. open_session 会列出该目录适用的项目说明文件（如 AGENTS.md），开始工作前先用 read_only_call 调用 read 读取它们。
+3. open_session 还会列出电脑上可用的 Skills。任务符合某个 Skill 的描述时，先用 read_only_call 调用 read 读取它的 SKILL.md，再按说明操作。
+4. 运行命令用 run；读取和搜索文件用 read_only_call 调用 read、grep、find、ls；修改文件用 call 调用 edit、write。
 5. list_capabilities 列出扩展和 MCP 服务器提供的其他工具。
 6. 需要把电脑上的文件发给用户时，用 upload_file 上传并获取临时下载链接；之后可用 get_download_link 获取新链接，用完后可用 expire_file 删除。
-7. 用户允许当前任务使用 Pi 时，可以用 delegate 委派；找回以前的委派用 list_delegations，续接时把相应的 delegation_id 传给 delegate。delegate 默认非阻塞，提交后立即返回 job_id（如需阻塞等待最多 ${WAIT_SECONDS} 秒可传 wait: true）；run、call 和 upload_file 最多等待约 ${WAIT_SECONDS} 秒，未完成时返回 job_id。之后用 wait 查看状态、进度或结果（默认立即返回，不阻塞；需要等待时传 wait_seconds），用 cancel 停止。对于耗时较长的委派，不要连续循环调用 wait：如果当前环境支持定时任务，建议设定定时任务按 job_id 定期检查；否则直接告知用户任务已启动并附带 job_id，待用户稍后让你查询。`;
+7. 用户允许当前任务使用 Pi 时，可以用 delegate 委派；找回以前的委派用 list_delegations，续接时把相应的 delegation_id 传给 delegate。delegate 默认非阻塞，提交后立即返回 job_id（如需阻塞等待最多 ${WAIT_SECONDS} 秒可传 wait: true）；run、call、read_only_call 和 upload_file 最多等待约 ${WAIT_SECONDS} 秒，未完成时返回 job_id。之后用 wait 查看状态、进度或结果（默认立即返回，不阻塞；需要等待时传 wait_seconds），用 cancel 停止。对于耗时较长的委派，不要连续循环调用 wait：如果当前环境支持定时任务，建议设定定时任务按 job_id 定期检查；否则直接告知用户任务已启动并附带 job_id，待用户稍后让你查询。`;
 
 export function handleMcp(
 	request: Request,
@@ -64,7 +64,9 @@ function buildServer(
 	const hub = hubOf(env, userId);
 	const jobId = z
 		.string()
-		.describe("run、call、delegate 或 upload_file 返回的 job_id");
+		.describe(
+			"run、call、read_only_call、delegate 或 upload_file 返回的 job_id",
+		);
 
 	async function forward<
 		K extends Exclude<OpName, "open_session" | "upload_file">,
@@ -172,7 +174,7 @@ function buildServer(
 			} else if (skills.length > 0) {
 				lines.push(
 					"",
-					"可用的 Skills（任务符合描述时，先用 call 调用 read 读取 SKILL.md，再按说明操作）：",
+					"可用的 Skills（任务符合描述时，先用 read_only_call 调用 read 读取 SKILL.md，再按说明操作）：",
 					...formatSkills(skills),
 				);
 			}
@@ -206,15 +208,36 @@ function buildServer(
 		},
 	);
 
+	// 单独提供只读工具：有的客户端（如 Gemini 的子代理）只能使用标为只读的工具
+	server.registerTool(
+		"read_only_call",
+		{
+			title: "读取和搜索文件",
+			description: `调用 Pi 的只读工具：
+- read { path, offset?, limit? }：读取文件，offset 和 limit 按行计
+- grep { pattern, path?, glob?, ignoreCase?, literal?, context?, limit? }：搜索文件内容
+- find { pattern, path? }：按文件名 glob 查找文件
+- ls { path? }：列出目录
+最多等待约 ${WAIT_SECONDS} 秒，未完成时返回 job_id。`,
+			inputSchema: z.object({
+				session_id: SESSION_ID,
+				tool: z.enum(["read", "grep", "find", "ls"]).describe("工具名称"),
+				args: z
+					.record(z.string(), z.unknown())
+					.default({})
+					.describe("工具参数"),
+			}),
+			annotations: { readOnlyHint: true, openWorldHint: false },
+		},
+		async ({ session_id, tool, args }) =>
+			jobResult(await forward("call", { sessionId: session_id, tool, args })),
+	);
+
 	server.registerTool(
 		"call",
 		{
 			title: "调用 Pi 工具",
 			description: `调用 Pi 的工具，常用的有：
-- read { path, offset?, limit? }：读取文件，offset 和 limit 按行计
-- grep { pattern, path?, glob?, ignoreCase?, literal?, context?, limit? }：搜索文件内容
-- find { pattern, path? }：按文件名 glob 查找文件
-- ls { path? }：列出目录
 - edit { path, edits: [{ oldText, newText }] }：精确替换文件内容，oldText 必须在文件中唯一
 - write { path, content }：创建或覆盖文件
 其他工具（扩展和 MCP 服务器提供的）用 list_capabilities 查看名称和参数。最多等待约 ${WAIT_SECONDS} 秒，未完成时返回 job_id。`,
@@ -391,7 +414,8 @@ function buildServer(
 		"cancel",
 		{
 			title: "停止任务",
-			description: "停止 run、call、delegate 或 upload_file 的任务。",
+			description:
+				"停止 run、call、read_only_call、delegate 或 upload_file 的任务。",
 			inputSchema: z.object({ job_id: jobId }),
 			annotations: { destructiveHint: false, openWorldHint: false },
 		},
@@ -540,7 +564,7 @@ function jobResult(result: Result<JobResult>): CallToolResult {
 	}
 	if (job.fullOutputPath) {
 		parts.push(
-			`输出过长，已省略中间部分。完整输出保存在 ${job.fullOutputPath}，可以用 call 调用 read 或 grep 查看。`,
+			`输出过长，已省略中间部分。完整输出保存在 ${job.fullOutputPath}，可以用 read_only_call 调用 read 或 grep 查看。`,
 		);
 	}
 	if (job.output) {
