@@ -212,7 +212,8 @@ function launchdDomain(): string {
 /**
  * 按新的 plist 重新加载服务。
  * 由后台服务里运行的命令调用时，停止服务会结束该命令所在的进程组；
- * 停止和启动放在独立的进程组里连续执行，服务才能重新启动。
+ * 停止和启动放在独立的进程组里执行，服务才能重新启动。
+ * bootout 不等旧进程退出就返回，此时启动会失败，所以先等服务卸载完。
  */
 function reloadLaunchd(plist: string): void {
 	// Node 的类型定义没有列出 spawnSync 的 detached，实际支持
@@ -221,7 +222,9 @@ function reloadLaunchd(plist: string): void {
 		"/bin/sh",
 		[
 			"-c",
-			'launchctl bootout "$1/$2" 2>/dev/null; exec launchctl bootstrap "$1" "$3"',
+			`launchctl bootout "$1/$2" 2>/dev/null
+while launchctl print "$1/$2" >/dev/null 2>&1; do sleep 0.1; done
+exec launchctl bootstrap "$1" "$3"`,
 			"sh",
 			launchdDomain(),
 			LABEL,
