@@ -1,10 +1,10 @@
 name: 临时验证
 on: { pull_request: }
 jobs:
-  diag:
+  restart:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with: { node-version: 24 }
-      - run: bash .github/tmp/diag.sh plain; bash .github/tmp/diag.sh wait
+      - run: node .github/tmp/harness.ts check
