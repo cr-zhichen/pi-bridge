@@ -1,6 +1,8 @@
 #!/usr/bin/env node
+import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { createInterface } from "node:readline/promises";
+import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import pkg from "../package.json" with { type: "json" };
 import { Bridge, log } from "./bridge.ts";
@@ -17,6 +19,7 @@ import {
 	saveConfig,
 } from "./config.ts";
 import { connect, fetchDevices, setAutoUpdate } from "./connection.ts";
+import { handoffTarget, managedMain } from "./managed.ts";
 import { findPi, loadPi, piProblem } from "./pi.ts";
 import {
 	installService,
@@ -56,7 +59,11 @@ const HELP = `pi-bridge ${pkg.version}
   -v, --version       显示版本
 `;
 
+const target = handoffTarget();
+
 const { values, positionals } = parseArgs({
+	// 转交时参数由目标版本解析，这里的版本可能不认识新参数
+	args: target ? [] : process.argv.slice(2),
 	allowPositionals: true,
 	options: {
 		name: { type: "string" },
@@ -66,20 +73,30 @@ const { values, positionals } = parseArgs({
 	},
 });
 
-try {
-	await main(positionals);
-} catch (error) {
-	const message = error instanceof Error ? error.message : String(error);
-	if (
-		(values.service && process.platform !== "linux") ||
-		process.env[SERVICE_LOG_ENV] === "1"
-	) {
-		process.env[SERVICE_LOG_ENV] = "1";
-		log(message);
-	} else {
-		console.error(message);
+if (target) {
+	// 在同一进程内加载，信号和退出码无需转发
+	process.argv[1] = target;
+	await import(pathToFileURL(target).href);
+} else {
+	await run();
+}
+
+async function run(): Promise<void> {
+	try {
+		await main(positionals);
+	} catch (error) {
+		const message = error instanceof Error ? error.message : String(error);
+		if (
+			(values.service && process.platform !== "linux") ||
+			process.env[SERVICE_LOG_ENV] === "1"
+		) {
+			process.env[SERVICE_LOG_ENV] = "1";
+			log(message);
+		} else {
+			console.error(message);
+		}
+		process.exitCode = 1;
 	}
-	process.exitCode = 1;
 }
 
 async function main([command, ...args]: string[]): Promise<void> {
@@ -355,7 +372,16 @@ async function update(): Promise<void> {
 	installVersion(latest);
 	console.log(`已更新到 ${latest}`);
 	if (serviceInstalled()) {
-		installService();
+		// 由新版本重写服务配置，启动参数才与新版本一致
+		try {
+			execFileSync(process.execPath, [managedMain(), "service", "install"], {
+				stdio: ["ignore", "ignore", "inherit"],
+			});
+		} catch {
+			throw new Error(
+				"重启后台服务失败，请根据上面的提示处理后运行 pi-bridge service install",
+			);
+		}
 		console.log("后台服务已重启");
 	}
 }

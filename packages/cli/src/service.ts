@@ -3,7 +3,6 @@ import {
 	chmodSync,
 	existsSync,
 	mkdirSync,
-	realpathSync,
 	rmSync,
 	writeFileSync,
 } from "node:fs";
@@ -16,12 +15,11 @@ import {
 	SERVICE_LOG,
 	SERVICE_LOG_ENV,
 } from "./config.ts";
+import { ensureManagedMain } from "./managed.ts";
 
 const NAME = "pi-bridge";
 const LABEL = "dev.pi-bridge";
 const SERVICE_STDERR_LOG = join(DATA_DIR, "service-err.log");
-/** 当前运行的入口文件：从源码运行时是 main.ts，安装后是打包好的 main.js。 */
-const MAIN = realpathSync(process.argv[1] ?? "");
 
 /**
  * 开机后自动运行 pi-bridge start。
@@ -29,6 +27,7 @@ const MAIN = realpathSync(process.argv[1] ?? "");
  */
 export function installService(): void {
 	mkdirSync(DATA_DIR, { recursive: true });
+	const mainPath = ensureManagedMain();
 	switch (process.platform) {
 		case "darwin": {
 			const plist = launchdPlistPath();
@@ -36,7 +35,11 @@ export function installService(): void {
 			mkdirSync(dirname(plist), { recursive: true });
 			writeFileSync(SERVICE_STDERR_LOG, "", { flag: "a", mode: 0o600 });
 			chmodSync(SERVICE_STDERR_LOG, 0o600);
-			writeFileSync(plist, launchdPlist(), { mode: 0o600 });
+			writeFileSync(
+				plist,
+				launchdPlist(serviceEnvironment(), process.execPath, mainPath),
+				{ mode: 0o600 },
+			);
 			chmodSync(plist, 0o600);
 			execFileSync("launchctl", ["bootstrap", launchdDomain(), plist]);
 			return;
@@ -48,7 +51,7 @@ export function installService(): void {
 			});
 			chmodSync(SERVICE_ENV_FILE, 0o600);
 			mkdirSync(dirname(unit), { recursive: true });
-			writeFileSync(unit, systemdUnit());
+			writeFileSync(unit, systemdUnit(process.execPath, mainPath));
 			execFileSync("systemctl", ["--user", "daemon-reload"]);
 			execFileSync("systemctl", ["--user", "enable", `${NAME}.service`]);
 			execFileSync("systemctl", ["--user", "restart", `${NAME}.service`]);
@@ -66,7 +69,7 @@ export function installService(): void {
 				file,
 				Buffer.concat([
 					Buffer.from([0xff, 0xfe]),
-					Buffer.from(windowsTask(), "utf16le"),
+					Buffer.from(windowsTask(mainPath), "utf16le"),
 				]),
 			);
 			endWindowsTask();
@@ -218,9 +221,9 @@ function uninstallLaunchd(): void {
 }
 
 export function launchdPlist(
-	env = serviceEnvironment(),
-	execPath = process.execPath,
-	mainPath = MAIN,
+	env: Record<string, string>,
+	execPath: string,
+	mainPath: string,
 ): string {
 	const args = [execPath, mainPath, "start", "--service"]
 		.map((arg) => `\t\t<string>${escapeXml(arg)}</string>`)
@@ -294,8 +297,8 @@ export function escapeSystemdPath(path: string): string {
 }
 
 export function systemdUnit(
-	execPath = process.execPath,
-	mainPath = MAIN,
+	execPath: string,
+	mainPath: string,
 	envFile = SERVICE_ENV_FILE,
 ): string {
 	return `[Unit]
@@ -335,7 +338,7 @@ function endWindowsTask(): void {
  * 通过 conhost --headless 启动 Node，运行时不显示控制台窗口；
  * 不限运行时长，使用电池时也照常运行（计划任务默认 72 小时后结束，且使用电池时不启动）。
  */
-function windowsTask(): string {
+function windowsTask(mainPath: string): string {
 	const sid = execFileSync("whoami", ["/user", "/fo", "csv", "/nh"], {
 		encoding: "utf8",
 	})
@@ -348,7 +351,7 @@ function windowsTask(): string {
 		"System32",
 		"conhost.exe",
 	);
-	const args = `--headless "${process.execPath}" "${MAIN}" start --service`;
+	const args = `--headless "${process.execPath}" "${mainPath}" start --service`;
 	return `<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo><Description>pi-bridge</Description></RegistrationInfo>
