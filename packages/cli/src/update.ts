@@ -208,6 +208,7 @@ export interface AutoUpdaterDeps {
 export interface AutoUpdater {
 	check: () => Promise<void>;
 	onRemoteToggle: (enabled: boolean) => Promise<void>;
+	restartWhenIdle: () => void;
 	onIdle: () => void;
 	stop: () => void;
 }
@@ -220,11 +221,12 @@ export function createAutoUpdater(deps: AutoUpdaterDeps): AutoUpdater {
 	let queuedCheck = false;
 	let toggleSeq = 0;
 	let knownEnabled: boolean | undefined;
-	let pendingRestartVersion: string | undefined;
+	let pendingRestart = false;
 	let failedVersion: string | undefined;
 
 	const tryRestart = () => {
-		if (stopped || restarting || !pendingRestartVersion || deps.isBusy()) {
+		// 检查期间可能正在安装，此时重启会中断安装；检查结束后会再次尝试
+		if (stopped || checking || restarting || !pendingRestart || deps.isBusy()) {
 			return;
 		}
 		restarting = true;
@@ -275,7 +277,7 @@ export function createAutoUpdater(deps: AutoUpdaterDeps): AutoUpdater {
 			if (stopped) {
 				return;
 			}
-			pendingRestartVersion = latest;
+			pendingRestart = true;
 			deps.log(
 				deps.isBusy()
 					? `已更新到 ${latest}，等待当前任务完成后重启后台服务`
@@ -290,7 +292,7 @@ export function createAutoUpdater(deps: AutoUpdaterDeps): AutoUpdater {
 	};
 
 	const runLoop = async (initialUseKnownEnabled: boolean) => {
-		if (stopped || checking || pendingRestartVersion || restarting) {
+		if (stopped || checking || pendingRestart || restarting) {
 			return;
 		}
 		checking = true;
@@ -300,12 +302,7 @@ export function createAutoUpdater(deps: AutoUpdaterDeps): AutoUpdater {
 				queuedCheck = false;
 				await runOnce(useKnown);
 				useKnown = true;
-			} while (
-				queuedCheck &&
-				!stopped &&
-				!pendingRestartVersion &&
-				!restarting
-			);
+			} while (queuedCheck && !stopped && !pendingRestart && !restarting);
 		} finally {
 			checking = false;
 		}
@@ -327,6 +324,10 @@ export function createAutoUpdater(deps: AutoUpdaterDeps): AutoUpdater {
 				return;
 			}
 			await runLoop(true);
+		},
+		restartWhenIdle: () => {
+			pendingRestart = true;
+			tryRestart();
 		},
 		onIdle: () => {
 			tryRestart();

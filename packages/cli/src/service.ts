@@ -1,4 +1,4 @@
-import { execFile, execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
 import {
 	chmodSync,
 	existsSync,
@@ -31,7 +31,6 @@ export function installService(): void {
 	switch (process.platform) {
 		case "darwin": {
 			const plist = launchdPlistPath();
-			uninstallLaunchd();
 			mkdirSync(dirname(plist), { recursive: true });
 			writeFileSync(SERVICE_STDERR_LOG, "", { flag: "a", mode: 0o600 });
 			chmodSync(SERVICE_STDERR_LOG, 0o600);
@@ -41,7 +40,7 @@ export function installService(): void {
 				{ mode: 0o600 },
 			);
 			chmodSync(plist, 0o600);
-			execFileSync("launchctl", ["bootstrap", launchdDomain(), plist]);
+			reloadLaunchd(plist);
 			return;
 		}
 		case "linux": {
@@ -208,6 +207,34 @@ function launchdPlistPath(): string {
 
 function launchdDomain(): string {
 	return `gui/${userInfo().uid}`;
+}
+
+/**
+ * 按新的 plist 重新加载服务。
+ * 由后台服务里运行的命令调用时，停止服务会结束该命令所在的进程组；
+ * 停止和启动放在独立的进程组里执行，服务才能重新启动。
+ * bootout 不等旧进程退出就返回，此时启动会失败，所以先等服务卸载完。
+ */
+function reloadLaunchd(plist: string): void {
+	// Node 的类型定义没有列出 spawnSync 的 detached，实际支持
+	const options = { detached: true, stdio: "inherit" } as const;
+	const { status } = spawnSync(
+		"/bin/sh",
+		[
+			"-c",
+			`launchctl bootout "$1/$2" 2>/dev/null
+while launchctl print "$1/$2" >/dev/null 2>&1; do sleep 0.1; done
+exec launchctl bootstrap "$1" "$3"`,
+			"sh",
+			launchdDomain(),
+			LABEL,
+			plist,
+		],
+		options,
+	);
+	if (status !== 0) {
+		throw new Error("启动后台服务失败，请根据上面的提示处理后重试");
+	}
 }
 
 function uninstallLaunchd(): void {
