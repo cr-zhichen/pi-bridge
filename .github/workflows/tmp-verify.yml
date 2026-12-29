@@ -1,14 +1,10 @@
 name: 临时验证
 on: { pull_request: }
 jobs:
-  restart:
-    strategy: { fail-fast: false, matrix: { os: [macos-latest, windows-latest], code: [新实现, 旧实现] } }
-    runs-on: ${{ matrix.os }}
+  diag:
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-        with: { fetch-depth: 0 }
       - uses: actions/setup-node@v4
         with: { node-version: 24 }
-      - if: matrix.code == '旧实现'
-        run: git checkout origin/main -- packages/cli/src/service.ts
-      - run: node .github/tmp/harness.ts check
+      - run: bash .github/tmp/diag.sh plain; bash .github/tmp/diag.sh wait
