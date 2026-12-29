@@ -16,7 +16,6 @@ export interface NpmUpdatePlan {
 }
 
 export interface NpmUpdatePlanOptions {
-	mainPath?: string;
 	dataDir?: string;
 	execPath?: string;
 	pathEnv?: string;
@@ -67,7 +66,7 @@ function safeRealpath(filePath: string): string {
 
 /**
  * 计算 npm 升级命令：
- * - 位于 ~/.pi-bridge/prefix 托管安装目录内时，使用对应 --prefix 原地更新；
+ * - 始终安装到 ~/.pi-bridge/prefix，不写入可能需要管理员权限的全局目录；
  * - 始终将当前 node 所在目录置于 PATH 首位，优先使用同目录自带的 npm，
  *   同时避免 Windows shell: true 下把含空格的绝对路径作为命令名。
  */
@@ -77,41 +76,23 @@ export function buildNpmUpdatePlan(
 ): NpmUpdatePlan {
 	const platform = options.platform ?? process.platform;
 	const pathMod = platform === "win32" ? win32 : posix;
-	const mainPath = options.mainPath ?? safeRealpath(process.argv[1] ?? "");
 	const dataDir = options.dataDir ?? DATA_DIR;
 	const execPath = options.execPath ?? process.execPath;
 	const pathEnv = options.pathEnv ?? process.env.PATH ?? "";
 
-	const managedPrefix = pathMod.resolve(dataDir, "prefix");
-	let inManagedPrefix = false;
-	if (mainPath) {
-		const normalizedMain = pathMod.resolve(mainPath);
-		const rel =
-			platform === "win32"
-				? pathMod.relative(
-						managedPrefix.toLowerCase(),
-						normalizedMain.toLowerCase(),
-					)
-				: pathMod.relative(managedPrefix, normalizedMain);
-		inManagedPrefix =
-			rel !== "" &&
-			rel !== ".." &&
-			!rel.startsWith(`..${pathMod.sep}`) &&
-			!pathMod.isAbsolute(rel);
-	}
-
-	const args = inManagedPrefix
-		? [
-				"install",
-				"-g",
-				"--ignore-scripts",
-				"--no-fund",
-				"--no-audit",
-				"--prefix",
-				managedPrefix,
-				`${pkg.name}@${version}`,
-			]
-		: ["install", "-g", `${pkg.name}@${version}`];
+	// Windows 上 npm 是 npm.cmd，需要通过 shell 运行；此时参数不会自动加引号
+	const shell = platform === "win32";
+	const prefix = pathMod.resolve(dataDir, "prefix");
+	const args = [
+		"install",
+		"-g",
+		"--ignore-scripts",
+		"--no-fund",
+		"--no-audit",
+		"--prefix",
+		shell ? `"${prefix}"` : prefix,
+		`${pkg.name}@${version}`,
+	];
 
 	const execDir = execPath ? pathMod.dirname(execPath) : "";
 	const sep = platform === "win32" ? ";" : ":";
@@ -125,19 +106,18 @@ export function buildNpmUpdatePlan(
 		command: "npm",
 		args,
 		envPath,
-		// Windows 上 npm 是 npm.cmd，需要通过 shell 运行
-		shell: platform === "win32",
+		shell,
 	};
 }
 
-/** 从打包后的 JS 运行时才允许自动原地更新；源码直跑（.ts）时跳过。 */
+/** 从打包后的 JS 运行时才允许自动更新；源码直跑（.ts）时跳过。 */
 export function canSelfUpdate(
 	mainPath = safeRealpath(process.argv[1] ?? ""),
 ): boolean {
 	return Boolean(mainPath) && !/\.[cm]?ts$/i.test(mainPath);
 }
 
-/** 用 npm 全局或托管前缀安装指定版本，npm 的输出直接显示在终端。 */
+/** 用 npm 安装指定版本，npm 的输出直接显示在终端。 */
 export function installVersion(version: string): void {
 	const plan = buildNpmUpdatePlan(version);
 	try {
